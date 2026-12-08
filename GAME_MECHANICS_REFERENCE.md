@@ -16,13 +16,13 @@ AI assistance and co-authoring:
   code cleanup, and documentation.
 - Google Jules: substantial authorship of `Frontend/bridge.js`.
 
-Last updated: 2026-09-19
+Last updated: 2026-12-07
 
 ## Room Lifecycle
 
 Rooms are created through `POST /api/rooms` or the browser lobby
 (`GameRoomManager.create_room`). A room starts in `WAITING`, moves to
-`PLAYING` after the host starts the game (`GameRoomManager.start_game`),
+`PLAYING` after the game starts (`GameRoomManager.start_game`),
 enters `GRACE_PERIOD` after the final round following a Cambio call
 (`start_grace_period`), optionally enters `TIEBREAK` for unresolved score ties
 (`tally_scores`), and ends as `FINISHED` after a winner is determined
@@ -47,9 +47,7 @@ Each deck contains 54 cards:
 - 2 Jokers.
 
 The room can use one or two decks. `GameRoomManager.start_game` automatically
-switches to two decks when the configured deal would consume too much of one
-deck (more than two-thirds, or when the deal physically needs more cards than
-one deck holds).
+switches a one-deck room to two decks when the initial deal requires more than 36 cards.
 
 ## Card Values
 
@@ -76,10 +74,8 @@ mapped by rank in `get_card_ability`:
 
 - 7 or 8: `peek_self` - peek at one of your own cards.
 - 9 or 10: `peek_other` - peek at an opponent's card.
-- Jack or Queen: `blind_swap` - swap any two valid cards (yours or anyone
-  else's) without seeing either one.
-- Black King: `look_and_swap` - look at two valid cards, then optionally swap
-  them.
+- Jack or Queen: `blind_swap` - swap one occupied slot from each of two different players face down.
+- Black King: `look_and_swap` - look at one card from each of two different players, then optionally swap them.
 
 `GameRoomManager.resolve_card_ability` validates and executes all four
 ability types from a single shared method. It is called from two places that
@@ -100,11 +96,11 @@ Ability reveal results are sent privately to the acting player
 `card_being_looked_at` broadcast so they see *that* a card is being
 inspected, but not its face.
 
-A drawn card's ability opportunity must never be silently lost just because
-the turn ends some other way (a wrong-guess elimination penalty, for
-example) - `GameRoomManager.discard_pending_drawn_card` is the shared path
-that discards a still-pending drawn card and opens its ability, reused by
-both the normal `resolve_draw` discard and the elimination-penalty flow.
+`resolve_draw` handles a deliberate discard. It broadcasts `draw_discarded`
+to the room and sends `ability_opportunity` to the acting player if the card
+grants an ability. A failed `eliminate_card` guess on the active player's
+turn uses `GameRoomManager.discard_pending_drawn_card` to settle any unresolved
+draw and offer its ability. A turn timeout clears pending abilities.
 
 ## Round Start
 
@@ -145,9 +141,9 @@ the timer genuinely expires.
 
 ## Eliminations
 
-Any player may attempt to eliminate any card - their own or an opponent's -
-by matching the rank of the top discard, on any turn (not only their own),
-via the `eliminate_card` message handler:
+Players can match the rank of the top discard on any turn. Tapping your
+own card sends `play_card`. Tapping another player's slot sends
+`eliminate_card` with its owner and index.
 
 - Eliminating your own matching card just removes that card slot (sets it to
   `None`; slots are never re-packed, so eliminated cards leave a visible
@@ -157,9 +153,10 @@ via the `eliminate_card` message handler:
   `player.pending_replacement_target`). If the target leaves the room before
   the replacement is given, the obligation is cancelled
   (`release_replacement_debts_to`), not silently forgotten.
-- A wrong elimination attempt draws a penalty card
-  (`GameRoomManager.apply_penalty_draw`) and, if it was the guesser's own
-  turn, ends it.
+- A wrong guess draws a penalty card (`GameRoomManager.apply_penalty_draw`).
+  The own-hand `play_card` handler keeps the turn order. A failed
+  `eliminate_card` on the guesser's turn advances play once any pending
+  discard ability has been resolved.
 - Once a player calls Cambio, their hand is frozen: it can no longer be
   targeted by an elimination, a replacement, or a swap ability, for the rest
   of the round.
@@ -260,7 +257,10 @@ self-recall.
 - Rendering room state (`renderBoard` and friends).
 - Handling draw, swap, ability, Cambio, and elimination interactions, and
   sending the matching message type via `sendMessage`.
-- Showing animations, notifications, turn timers, and score results.
+- Capturing source positions in `captureTableMoves` before rendering a new
+  snapshot, then tracking destination slots in `playTableMoves`. Hand slots
+  use the server's zero-based indices and keep their positions after a match.
+  The motion layer accepts updated destinations while the board stays playable.
 - Pre-filling direct join links such as `/join/ABC123`.
 
 The backend remains authoritative for all game state and validation - the
@@ -280,7 +280,8 @@ reviewing changes without wanting to grep the whole file first.
 | Use a discard ability | `use_ability` | `GameRoomManager.resolve_card_ability` |
 | Resolve a look-and-swap decision | `resolve_swap_decision` | `GameRoomManager.resolve_pending_swap_decision` |
 | Skip a pending ability | `skip_ability` | inline handler in `websocket_endpoint` |
-| Attempt an elimination | `eliminate_card` | inline handler; wrong guess calls `apply_penalty_draw` |
+| Match your own card | `play_card` | inline handler in `websocket_endpoint` |
+| Match another player’s card | `eliminate_card` | inline handler; wrong guess calls `apply_penalty_draw` |
 | Give an elimination replacement | `give_replacement` | inline handler in `websocket_endpoint` |
 | Call Cambio | `call_cambio` | `GameRoomManager.perform_cambio_call` |
 | Leave the room | `leave_room` | `GameRoomManager.remove_player_from_game` |

@@ -34,8 +34,8 @@ Live site: https://cambiogame.com
 
 - `Backend/backend.py`: FastAPI app, REST endpoints, WebSocket handler, room
   manager, scoring, cleanup, reconnection, timers, and bot behavior.
-- `Backend/test_room_manager.py`: Backend tests for deck logic, room
-  management, reconnection, cleanup, scoring, and win-condition edge cases.
+- `Backend/test_room_manager.py`: Room lifecycle, bot decisions, turn flow, and tiebreak tests.
+- `Backend/test_deck.py` and `Backend/test_win_condition_edge_cases.py`: Deck composition and scoring edge cases.
 - `Frontend/index.html`: Main app markup and CSS.
 - `Frontend/bridge.js`: Browser-side state bridge for API calls, WebSocket
   events, rendering, animations, session persistence/reconnection, and lobby
@@ -69,6 +69,7 @@ http://127.0.0.1:8000
 Run tests:
 
 ```bash
+python3 -m pip install pytest
 python3 -m pytest Backend
 ```
 

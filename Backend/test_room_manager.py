@@ -55,11 +55,10 @@ def test_deck_auto_adjustment_above_threshold():
     assert room.num_decks == 2
     assert len(room.game_state.deck) == (2 * 54) - (7 * 6) - 1
 
-def test_deck_auto_adjustment_safety_check():
+def test_large_deal_leaves_enough_cards_for_draws():
     manager = GameRoomManager()
 
     # Test Case 3: 10 players, 5 cards each (total 50). num_decks should auto-adjust to 2.
-    # Logic: total_drawn > 48.
     room = manager.create_room(username="Player1", max_players=10, num_decks=1, initial_hand_size=5)
     # Add 9 more players
     for i in range(2, 11):

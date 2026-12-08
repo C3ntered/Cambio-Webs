@@ -11,7 +11,6 @@ AI assistance and co-authoring:
       implementation assistance.
     - Anthropic Claude: debugging assistance.
     - Google Jules: substantial authorship of Frontend/bridge.js.
-Last updated: 2026-06-30
 """
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Response
@@ -43,7 +42,7 @@ def as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 # ============================================================================
-# Background cleanup task (defined after room_manager is instantiated below)
+# Application lifecycle
 # ============================================================================
 
 @asynccontextmanager
@@ -93,11 +92,7 @@ async def lifespan(app):
         except asyncio.CancelledError:
             pass
 
-# Initialize FastAPI app
 app = FastAPI(title="Cambio Card Game API", lifespan=lifespan)
-"""
-The main FastAPI application instance for the Cambio Card Game backend.
-"""
 
 # Define allowed origins
 default_origins = [
@@ -118,18 +113,14 @@ env_origins = os.environ.get("ALLOWED_ORIGINS", "")
 if env_origins:
     default_origins.extend([origin.strip() for origin in env_origins.split(",") if origin.strip()])
 
-# Security Fix: Starlette/FastAPI raises RuntimeError if "*" is in origins when allow_credentials is True.
-allow_credentials = True
+# Credentialed requests use explicit origins.
 default_origins = [o for o in default_origins if o != "*"]
-
-if not default_origins:
-    default_origins = ["https://cambio-webs.onrender.com"]
 
 # CORS middleware for frontend connection
 app.add_middleware(
     CORSMiddleware,
     allow_origins=default_origins,  # In production, specify your frontend domain
-    allow_credentials=allow_credentials,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -137,9 +128,6 @@ app.add_middleware(
 # Serve static files (bridge.js, etc.)
 base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 frontend_dir = os.path.join(base_dir, "Frontend")
-if not os.path.exists(frontend_dir):
-    # Fallback if running from a different context
-    frontend_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../Frontend")
 
 # Global cache for static files to improve performance and avoid blocking I/O
 _static_cache: Dict[tuple[str, str], Response] = {}
@@ -217,8 +205,7 @@ class Player(BaseModel):
     A human or bot participant in a room.
 
     ``hand`` keeps card slots as either ``Card`` or ``None``. A ``None`` slot is
-    an eliminated card position, which preserves board layout while still
-    counting as gone for win-condition checks.
+    an eliminated position. Slot indices stay stable, and scoring skips empty slots.
     """
     player_id: str
     username: str
@@ -244,7 +231,7 @@ class GameState(BaseModel):
     current_turn: Optional[str] = None  # player_id
     deck: List[Card] = []
     discard_pile: List[Card] = []
-    game_phase: str = "waiting"  # waiting, dealing, playing, finished
+    game_phase: str = "waiting"
     turn_number: int = 0
     viewing_phase: bool = False
     cambio_called: bool = False
@@ -274,7 +261,7 @@ class Room(BaseModel):
     last_activity: datetime = None  # Updated on any player action
     max_players: int = 4
     min_players: int = 2
-    num_decks: int = 1  # Number of decks to use (auto-calculated if >5 players)
+    num_decks: int = 1
     initial_hand_size: int = 4  # Number of cards to deal per player
     last_winner_id: Optional[str] = None
     grace_period_end: Optional[datetime] = None
@@ -291,7 +278,7 @@ class CreateRoomRequest(BaseModel):
     """
     username: str
     max_players: int = 4
-    num_decks: Optional[int] = None  # If None, auto-calculate based on player count (>5 = 2 decks)
+    num_decks: Optional[int] = None  # Default to two decks for rooms with more than five seats.
     initial_hand_size: int = 4  # 4, 6, or 8
     play_with_bot: bool = False
     turn_timer_enabled: bool = False
@@ -333,8 +320,8 @@ BOT_END_TURN_DELAY_RANGE = (1.2, 2.0)
 # at least this bad - otherwise giving up a decent card for an unknown one
 # is a bad trade in expectation.
 BOT_SWAP_AWAY_VALUE_THRESHOLD = 7
-# Cambio is called for certain below the low threshold, and as a coin flip
-# in the soft range below it - mirrors a cautious-but-not-perfect player.
+# The bot always calls at or below the lower threshold, then uses the
+# configured probability up to the soft threshold.
 BOT_CAMBIO_CALL_SCORE_THRESHOLD = 5
 BOT_CAMBIO_CALL_SCORE_SOFT_THRESHOLD = 9
 BOT_CAMBIO_CALL_SOFT_CHANCE = 0.35
@@ -789,7 +776,6 @@ class GameRoomManager:
             return
         
         room.status = GameStatus.PLAYING
-        room.game_state.game_phase = "dealing"
         self._clear_bot_memory_for_room(resolved_room_id)
 
         # Auto-adjust number of decks based on actual player count if needed.
@@ -797,11 +783,6 @@ class GameRoomManager:
         total_drawn = len(room.players) * room.initial_hand_size
         if total_drawn > 36 and room.num_decks == 1:
             room.num_decks = 2
-        
-        # Safety Check: If user forced 1 deck but we physically need more (e.g. 50 cards needed), force 2.
-        # Standard deck = 54 cards. 
-        if total_drawn > 48 and room.num_decks == 1:
-             room.num_decks = 2
         
         # Create and shuffle deck(s)
         deck = self.create_deck(room.num_decks)
@@ -822,7 +803,7 @@ class GameRoomManager:
             starter_card = room.game_state.deck.pop()
             room.game_state.discard_pile.append(starter_card)
         
-        # Start in viewing phase - Players look at 2 cards
+        # Players see the bottom row of their starting hand during the viewing phase.
         room.game_state.game_phase = "viewing"
         room.game_state.viewing_phase = True
         
@@ -937,7 +918,7 @@ class GameRoomManager:
         Delete rooms that have been inactive too long.
         Broadcasts a warning to connected players before closing.
         Thresholds:
-          - Bot-only rooms:                          5 minutes inactivity
+          - Rooms with a bot and no connected human: 5 minutes inactivity
           - PLAYING/TIEBREAK with no connected humans: 10 minutes inactivity
           - PLAYING/TIEBREAK with connected humans:    20 minutes inactivity (any move resets timer)
           - WAITING rooms with no connected humans:  15 minutes
@@ -951,10 +932,7 @@ class GameRoomManager:
             age = (now - (room.last_activity or room.created_at)).total_seconds()
             connected_humans = sum(1 for p in room.players if p.is_connected and not p.is_bot)
             has_bot = any(p.is_bot for p in room.players)
-            has_human = any(not p.is_bot for p in room.players)
-            bot_only_or_abandoned_bot_room = has_bot and (not has_human or connected_humans == 0)
-
-            if bot_only_or_abandoned_bot_room and age > BOT_ONLY_ROOM_TIMEOUT_SECONDS:
+            if has_bot and connected_humans == 0 and age > BOT_ONLY_ROOM_TIMEOUT_SECONDS:
                 to_delete.append((room_id, "bot_only"))
             elif room.status == GameStatus.FINISHED and age > FINISHED_ROOM_TIMEOUT_SECONDS:
                 to_delete.append((room_id, "game_finished"))
@@ -1280,7 +1258,7 @@ class GameRoomManager:
         Advance ``current_turn`` and update final-round countdown state.
 
         Returns ``"GRACE_PERIOD"`` when the final round has completed and the
-        room should enter scoring grace period.
+        room has entered its scoring grace period.
         """
         if room_id not in self.rooms:
             return None
@@ -1420,8 +1398,6 @@ class GameRoomManager:
             # Immunity Check: Cannot swap with a player who called Cambio
             if room.game_state.cambio_caller:
                 if room.game_state.cambio_caller == source_pid or room.game_state.cambio_caller == target_pid:
-                    # Notify only the acting player? Or return false?
-                    # Ideally notify.
                     await self.send_to_player(room_id, acting_player.player_id, {
                         "type": "error",
                         "message": "Cannot swap with a player who called Cambio!"
@@ -1654,17 +1630,9 @@ class GameRoomManager:
 
     async def discard_pending_drawn_card(self, room_id: str, player: "Player", websocket) -> bool:
         """
-        Discard a player's still-undecided drawn card and offer its ability,
-        exactly like a deliberate ``resolve_draw`` discard would.
-
-        Used both by that normal path and by anything else that ends a
-        player's turn while a draw is still unresolved (e.g. a wrong-guess
-        elimination penalty) - the card, and its ability, must never be
-        silently dropped just because the turn is ending some other way.
-
-        Returns True if this opened an ability opportunity (the caller must
-        NOT end the turn yet); False if there was nothing pending or the
-        discarded card has no ability (the caller may end the turn normally).
+        Settle a pending draw after a failed elimination on the guesser's turn.
+        Return True when the private ability prompt keeps the turn open.
+        The ordinary discard handler also broadcasts the card to the table.
         """
         room = self.rooms.get(room_id)
         if not room or not player.pending_drawn_card:
@@ -1833,10 +1801,8 @@ class GameRoomManager:
         """
         Decide whether the bot should call Cambio at the start of its turn.
 
-        Uses the bot's real hand total (the bot already "cheats" by reading
-        its own hand directly, same as the rest of the bot heuristics) - a
-        near-certain call below a low threshold, a coin flip in a soft range
-        above it, mirroring a cautious-but-imperfect player.
+        Sum the occupied slots. Call at or below the low threshold, use
+        BOT_CAMBIO_CALL_SOFT_CHANCE up to the soft threshold, and otherwise pass.
         """
         if room.game_state.cambio_called:
             return False
@@ -1874,9 +1840,8 @@ class GameRoomManager:
 
     def _bot_plan_swap(self, room: Room, bot: Player) -> Optional[Tuple[Tuple[str, int], Tuple[str, int]]]:
         """
-        Plan a blind_swap/look_and_swap trade: always offer the bot's own
-        worst card, and prefer a target slot the bot already knows is worse
-        than that card. With no such lead, only trade blindly when the
+        Offer the bot's highest-value card for a known lower-value card.
+        Without a known improvement, trade blindly only when the
         bot's worst card is bad enough that a random opponent card is
         likely an upgrade in expectation.
 
@@ -2267,7 +2232,7 @@ class GameRoomManager:
         await self.end_turn(room_id)
 
 
-    async def end_turn(self, room_id: str) -> Optional[str]:
+    async def end_turn(self, room_id: str) -> None:
         """
         Advance to the next player, broadcast state, and schedule bots.
 
@@ -2275,7 +2240,6 @@ class GameRoomManager:
         Cambio is called and every other player finishes one turn.
         """
         room = self.rooms.get(room_id)
-        outgoing = None
         if room:
             outgoing = next((p for p in room.players if p.player_id == room.game_state.current_turn), None)
             # A turn must never leak client action state into that player's next turn.
@@ -2299,17 +2263,15 @@ class GameRoomManager:
             })
         if cambio_result == "GRACE_PERIOD":
             await self.broadcast_grace_period_started(room_id, "Final round ended! Grace Period started.")
-            return None
+            return
         self.schedule_bot_turn(room_id)
-        return None
 
 
 def get_room_dict_for_broadcast(room: Room, hide_pending_for_player: Optional[str] = None) -> dict:
     """
-    Serialize a room for broadcast, optionally hiding one player's pending draw.
-
-    Opponents should know that a player drew a card, but not the identity of a
-    still-pending deck draw.
+    Return a room snapshot for a draw announcement. When a player ID is
+    supplied, clear that player's pending_drawn_card in the serialized copy.
+    Other Room fields retain their normal serialized values.
     """
     d = room.model_dump(mode='json')
     if hide_pending_for_player:
@@ -2360,7 +2322,7 @@ async def instructions():
 @app.post("/api/rooms", response_model=Room)
 async def create_room(request: CreateRoomRequest):
     """
-    Create a new room and return its initial public state.
+    Create a room and return the initial Room snapshot, including the creator.
     """
     room = room_manager.create_room(
         request.username, 
@@ -2388,16 +2350,13 @@ async def join_room(room_id: str, request: JoinRoomRequest):
     Add a player to a room and return the player's WebSocket identity.
     """
     room_id = room_manager._normalize_room_id(room_id)
-    try:
-        room, player_id = room_manager.join_room(room_id, request.username)
-        room_manager.touch_room(room_id)
-        return {
-            "room": room,
-            "player_id": player_id,
-            "websocket_url": f"/ws/{room_id}"
-        }
-    except HTTPException as e:
-        raise e
+    room, player_id = room_manager.join_room(room_id, request.username)
+    room_manager.touch_room(room_id)
+    return {
+        "room": room,
+        "player_id": player_id,
+        "websocket_url": f"/ws/{room_id}"
+    }
 
 @app.post("/api/rooms/{room_id}/bot")
 async def add_bot(room_id: str, request: AddBotRequest):
@@ -2638,7 +2597,7 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
                     })
                     continue
                 
-                # Elimination can be done by anyone at any time (except during viewing phase probably)
+                # Own-hand matches are open to every seat after the initial viewing phase.
                 if room.game_state.game_phase == "viewing":
                      await websocket.send_json({
                         "type": "error",
@@ -2646,37 +2605,21 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
                     })
                      continue
 
-                # Check if player has the card (and it's not None)
-                card_found = False
-                played_card = None
-                hand_index = None
+                # Prefer the requested slot when two decks contain identical cards.
+                # Older clients can send just the card, so retain the value lookup.
+                if card_index is not None and 0 <= card_index < len(player.hand) and player.hand[card_index] == card:
+                    hand_index = card_index
+                else:
+                    hand_index = next((i for i, held in enumerate(player.hand) if held == card), None)
 
-                if card_index is not None:
-                    # Use specific index provided by client (fixes duplicate card issues)
-                    if 0 <= card_index < len(player.hand) and player.hand[card_index]:
-                        hand_card = player.hand[card_index]
-                        # Verify it matches the card data sent (optional but good for consistency)
-                        if hand_card.suit == card.suit and hand_card.rank == card.rank:
-                            played_card = hand_card
-                            hand_index = card_index
-                            card_found = True
-                
-                if not card_found:
-                    # Fallback to search by value (if index not provided or mismatch)
-                    for i, hand_card in enumerate(player.hand):
-                        if hand_card and hand_card.suit == card.suit and hand_card.rank == card.rank:
-                            played_card = hand_card
-                            hand_index = i
-                            card_found = True
-                            break
-                
-                if not card_found:
+                if hand_index is None:
                     await websocket.send_json({
                         "type": "error",
                         "message": "Card not in hand or already eliminated"
                     })
                     continue
 
+                played_card = player.hand[hand_index]
                 # Sacrifice rule: card must match the top of the discard pile
                 top_discard = room.game_state.discard_pile[-1] if room.game_state.discard_pile else None
                 if top_discard and played_card.rank != top_discard.rank:
@@ -3320,10 +3263,7 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
                 room.status = GameStatus.WAITING
                 room.game_state = GameState()
                 
-                # Reset player hands and states (but keep scores? User said "Play Again" usually implies fresh start or round. 
-                # Let's keep scores if they want to track rounds, but clear hands.)
-                # "it bring us back to the start lobby and shows the players" -> usually implies full reset or new round.
-                # Let's reset everything for a fresh game as per "bring us back to the start lobby".
+                # Keep the seats and last winner for the next deal.
                 for p in room.players:
                     p.hand = []
                     p.last_draw_source = None

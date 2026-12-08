@@ -3,7 +3,6 @@
     Author: Kai Holland
     AI assistance/co-authoring: OpenAI ChatGPT/Codex, Anthropic Claude for debugging,
     and Google Jules for most of Frontend/bridge.js.
-    Last updated: 2026-06-30
 -->
 <!DOCTYPE html>
 
@@ -432,38 +431,6 @@
             color: white;
         }
 
-        .action-buttons {
-            margin: 20px 0;
-            display: flex;
-            justify-content: center;
-            gap: 15px;
-        }
-
-        .action-buttons button {
-            padding: 12px 24px;
-            font-size: 16px;
-            border: none;
-            border-radius: 24px;
-            cursor: pointer;
-            background-color: #2196F3;
-            color: white;
-            font-weight: bold;
-            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
-            transition: background-color 0.2s, transform 0.1s;
-        }
-
-        .action-buttons button:hover:not(:disabled) {
-            background-color: #1976D2;
-            transform: translateY(-2px);
-        }
-
-        .action-buttons button:disabled {
-            background-color: #90A4AE;
-            cursor: not-allowed;
-            transform: none;
-            box-shadow: none;
-        }
-
         #card-container {
             display: grid;
             grid-template-rows: repeat(2, var(--player-card-height));
@@ -630,26 +597,6 @@
             text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.5);
         }
 
-        .swapped-highlight {
-            animation: pulse-orange 1s infinite;
-            border-color: #ff9800 !important;
-            border-width: 4px !important;
-        }
-
-        @keyframes pulse-orange {
-            0% {
-                box-shadow: 0 0 0 0 rgba(255, 152, 0, 0.7);
-            }
-
-            70% {
-                box-shadow: 0 0 0 10px rgba(255, 152, 0, 0);
-            }
-
-            100% {
-                box-shadow: 0 0 0 0 rgba(255, 152, 0, 0);
-            }
-        }
-
         #notifications {
             position: fixed;
             bottom: 20px;
@@ -784,24 +731,6 @@
             transition: transform 0.2s;
         }
 
-
-        /* Target Selection Overlay */
-        .target-selected {
-            border-color: #00acc1 !important;
-            border-width: 3px !important;
-        }
-
-        .target-selected::after {
-            content: "🎯";
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            font-size: 32px;
-            pointer-events: none;
-            z-index: 20;
-            text-shadow: 0 0 5px white;
-        }
 
         /* Deck Pile Styling */
         #deck-pile {
@@ -957,12 +886,6 @@
             width: 100%;
             box-sizing: border-box;
             box-shadow: 0 8px 20px rgba(0, 0, 0, 0.12);
-        }
-
-        #action-feed h3 {
-            margin: 0 0 8px;
-            font-size: 16px;
-            color: #263238;
         }
 
         #action-feed-list {
@@ -1410,8 +1333,7 @@
             }
 
             #player-list h3,
-            #room-settings h3,
-            #action-feed h3 {
+            #room-settings h3 {
                 margin-bottom: 5px;
                 font-size: 14px;
             }
@@ -1606,10 +1528,6 @@
                 padding: 8px 10px;
             }
 
-            #action-feed h3 {
-                font-size: 14px;
-            }
-
             #room-settings h3 {
                 font-size: 14px;
             }
@@ -1698,63 +1616,6 @@
                 overflow: visible;
             }
 
-            #opponents-container[data-layout="table"] {
-                display: flex;
-                justify-content: flex-start;
-                gap: 8px;
-            }
-
-            #opponents-container[data-layout="table"] .opponent-hand {
-                position: static;
-                width: calc(var(--card-columns) * var(--opponent-card-width) + (var(--card-columns) - 1) * var(--opponent-card-gap) + 12px);
-                min-width: max-content;
-                margin: 0;
-                padding: 6px 4px;
-                gap: 4px;
-                flex: 0 0 auto;
-            }
-
-            #opponents-container[data-layout="grid"] {
-                display: grid;
-                grid-template-columns: repeat(3, minmax(0, 1fr));
-                gap: 6px;
-                align-content: start;
-            }
-
-            #opponents-container[data-layout="grid"] .opponent-hand {
-                width: calc(var(--card-columns) * var(--opponent-card-width) + (var(--card-columns) - 1) * var(--opponent-card-gap) + 12px);
-                margin: 0;
-                padding: 6px 4px;
-            }
-
-            .seat-top-left {
-                top: auto;
-                left: auto;
-            }
-
-            .seat-top-center {
-                top: auto;
-                left: auto;
-                transform: none;
-            }
-
-            .seat-top-right {
-                top: auto;
-                right: auto;
-            }
-
-            .seat-left-middle {
-                top: auto;
-                left: auto;
-                transform: none;
-            }
-
-            .seat-right-middle {
-                top: auto;
-                right: auto;
-                transform: none;
-            }
-
             .opponent-hand {
                 background: rgba(255, 255, 255, 0.86);
                 backdrop-filter: blur(4px);
@@ -1823,13 +1684,6 @@
                 padding: 10px;
             }
 
-            .action-buttons {
-                margin: 10px 0;
-                gap: 8px;
-                flex-wrap: wrap;
-            }
-
-            .action-buttons button,
             #draw-choice-panel button,
             #ability-panel button {
                 padding: 10px 14px;
@@ -1913,10 +1767,6 @@
 
             .settings-field {
                 font-size: 11px;
-            }
-
-            #opponents-container[data-layout="table"] .opponent-hand {
-                width: calc(var(--card-columns) * var(--opponent-card-width) + (var(--card-columns) - 1) * var(--opponent-card-gap) + 10px);
             }
 
             #play-area {
@@ -2077,6 +1927,7 @@
                 min-width: 0;
                 max-width: 100%;
                 width: auto;
+                margin: 0;
                 padding: 5px;
                 gap: 3px;
                 color: #f5faf6;
@@ -2137,7 +1988,6 @@
             .table-live #my-hand { position: static; text-align: center; padding: 8px; }
             .table-live #my-hand h3 { font-size: 15px; margin: 0; }
             .table-live #card-container { width: 100%; margin: 6px auto 0; padding: 2px 0; }
-            .table-live .action-buttons { margin: 0; }
             .table-live #draw-choice-panel:not([hidden]) {
                 display: grid;
                 grid-template-columns: auto 1fr;
@@ -2176,7 +2026,7 @@
         }
 
         @media (prefers-reduced-motion: reduce) {
-            .swapped-highlight, .wrong-guess-reveal, #notifications > div { animation: none; }
+            .wrong-guess-reveal, #notifications > div { animation: none; }
             .private-peek { animation: none; }
             #cambio-announcement.show { animation: none; opacity: 1; }
         }
@@ -2336,8 +2186,6 @@
                             <div id="ability-controls"></div>
                             <button id="skip-ability-btn" onclick="skipAbility()" style="margin-top: 10px; background-color: #78909c;">Skip
                                 Ability</button>
-                        </div>
-                        <div class="action-buttons">
                         </div>
                         <div id="card-container"></div>
                     </div>

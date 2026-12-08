@@ -4,12 +4,12 @@ How cambiogame.com is built: what runs where, how a game moves between the
 browser and the server, and the trade-offs behind it. For gameplay rules and a
 rule-to-code map, see `GAME_MECHANICS_REFERENCE.md`.
 
-Author: Kai Holland · Last updated: 2026-10-05
+Author: Kai Holland · Last updated: 2026-12-07
 
 ## 1. Context and goals
 
-Cambio is a real-time multiplayer card game for 2+ players (default max 4)
-plus a single-player practice mode against a bot. The design goals that shape
+Cambio is a real-time multiplayer card game with bot practice. The browser
+creates eight-seat rooms. API clients that omit `max_players` get four seats. The design goals that shape
 everything below:
 
 - **Free to host.** It runs on one small free-tier VM, so memory use has to
@@ -126,7 +126,7 @@ stateDiagram-v2
     GRACE_PERIOD --> TIEBREAK : lowest score tied
     TIEBREAK --> TIEBREAK : tiebreak draws tie again
     TIEBREAK --> FINISHED : tiebreak decided
-    FINISHED --> PLAYING : play_again
+    FINISHED --> WAITING : play_again
     WAITING --> [*] : stale cleanup
     FINISHED --> [*] : stale cleanup
     PLAYING --> [*] : abandoned cleanup
@@ -181,12 +181,10 @@ human pace.
 
 ## 4. Client (`bridge.js`)
 
-- **API base:** `getApiBase()` uses the page's own origin in production,
-  `localhost:8000` when the page is opened from a `file://` URL, and
-  `localhost:8000` when the page is served on port 8080.
-- **Session:** `{room_id, player_id}` is kept in **sessionStorage**, not
-  localStorage. It survives a refresh in the same tab, but a second tab
-  doesn't take over the seat.
+- `getApiBase()` maps both production hostnames to `https://cambiogame.com`.
+  Local files and pages on port 8080 use `http://localhost:8000`. Other pages use their own origin.
+- `saveSession()` stores `username`, `roomId`, and `playerId` in sessionStorage
+  so the browser can rejoin its seat after a refresh.
 - **Socket:** connects with `wss://<host>/ws/<room_id>`, sends `join` first,
   replies to server `heartbeat` messages, and dispatches about 35 server event
   types to render functions.
@@ -200,7 +198,7 @@ human pace.
 
 | Method | Path | Does |
 | --- | --- | --- |
-| POST | `/api/rooms` | Create room, creator becomes first player, returns `player_id` |
+| POST | `/api/rooms` | Return the new Room with its creator in `players` |
 | GET | `/api/rooms/{id}` | Room state (see §8) |
 | POST | `/api/rooms/{id}/join` | Join with username, returns `player_id` and `websocket_url` |
 | POST | `/api/rooms/{id}/bot` | Add a practice bot |
@@ -209,7 +207,7 @@ human pace.
 
 ### WebSocket (gameplay)
 
-All messages are JSON `{"type": ..., "data": {...}}`.
+Messages carry a `type` and usually a `data` payload. Error replies carry a top-level `message`.
 
 **Client → server:** `join` (must be first), `heartbeat_ack`,
 `draw_card`, `draw_from_discard`, `resolve_draw` (`swap` / `discard`),
@@ -219,7 +217,8 @@ All messages are JSON `{"type": ..., "data": {...}}`.
 `update_settings`, `game_state_request`, `leave_room`.
 
 **Server → client:** a full `game_state` snapshot on join, then events
-such as `card_drawn`, `card_played`, `cards_swapped`, `card_eliminated`,
+such as `card_drawn`, `player_drew_card`, `draw_discarded`, `card_played`,
+`cards_swapped`, `card_eliminated`, `replacement_given`,
 `ability_opportunity`, `ability_resolution`, `turn_ended`, `turn_timeout`,
 `cambio_called`, `grace_period_started`, `tiebreak_*`, `game_ended`,
 `player_joined/left/disconnected/reconnected`, `heartbeat`, `error`.
@@ -240,13 +239,18 @@ sequenceDiagram
     M-->>S: card, updated room
     S-->>A: card_drawn (card visible)
     S-->>B: player_drew_card (pending card hidden)
-    A->>S: {"type":"resolve_draw","data":{"action":"swap","index":2}}
-    S->>M: swap into slot 2, old card to discard
-    S-->>A: card_played + room
-    S-->>B: card_played + room
-    alt discarded card has an ability (7-8 peek, 9-10 spy, J/Q swap, K look and swap)
-        S-->>A: ability_opportunity
-        A->>S: use_ability / skip_ability
+    alt Swap into a hand slot
+        A->>S: resolve_draw (action=swap, card_index=2)
+        S-->>A: cards_swapped
+        S-->>B: cards_swapped
+    else Discard the deck draw
+        A->>S: resolve_draw (action=discard)
+        S-->>A: draw_discarded
+        S-->>B: draw_discarded
+        opt Drawn card grants an ability
+            S-->>A: ability_opportunity
+            A->>S: use_ability or skip_ability
+        end
     end
     S->>M: end_turn, then next_turn
     S-->>A: turn_ended
@@ -276,10 +280,8 @@ player gets their seat and hand back (`player_reconnected`). Otherwise
 | Waiting, humans connected | 45 min |
 | Finished | 10 min |
 
-**Restarts lose everything.** State lives only in memory, so a deploy or a VM
-reboot ends every active game. That's acceptable for a casual game; the
-`server_closing` event lets clients show a message instead of failing
-silently.
+State lives in memory. Restarting the server ends active games. The stale-room
+cleanup task sends `server_closing` before removing an inactive room.
 
 ## 7. Key decisions and trade-offs
 
@@ -314,9 +316,7 @@ fixed or deliberately accepted.
 3. **Single worker is an unwritten rule.** Note it in the deploy config (for
    example, a systemd unit running `uvicorn` with no `--workers` flag) so a
    future "performance" change doesn't break rooms.
-4. **Stale comment.** `getApiBase()` still says "use Render backend". Production
-   is now same-origin on the Oracle VM.
-5. **Nginx/systemd config isn't in the repo.** Adding a `deploy/` folder
+4. **Nginx/systemd config isn't in the repo.** Adding a `deploy/` folder
    (Nginx site file, systemd unit, renewal notes) would make rebuilding the VM
    repeatable.
 

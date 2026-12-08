@@ -13,7 +13,6 @@
  *   implementation assistance.
  * - Anthropic Claude: debugging assistance.
  *
- * Last updated: 2026-06-30
  */
 const GAME_STATUS = {
     WAITING: 'waiting',
@@ -22,19 +21,6 @@ const GAME_STATUS = {
     TIEBREAK: 'tiebreak',
     FINISHED: 'finished'
 };
-
-function escapeHTML(str) {
-    if (typeof str !== 'string') return str;
-    return str.replace(/[&<>"']/g, function (m) {
-        return {
-            '&': '&amp;',
-            '<': '&lt;',
-            '>': '&gt;',
-            '"': '&quot;',
-            "'": '&#39;'
-        }[m];
-    });
-}
 
 /**
  * Auto-detect the backend origin for local development and production.
@@ -49,7 +35,7 @@ const getApiBase = () => {
         return 'http://localhost:8000';
     }
 
-    // PRODUCTION: If on cambiogame.com, use Render backend
+    // Both production hostnames use the canonical HTTPS origin.
     if (window.location.hostname === 'cambiogame.com' ||
         window.location.hostname === 'www.cambiogame.com') {
         return 'https://cambiogame.com';
@@ -60,9 +46,6 @@ const getApiBase = () => {
         return 'http://localhost:8000';
     }
 
-    // Otherwise use the current origin (protocol + hostname + port)
-    // This works for both local development (http://localhost:8000)
-    // and production (https://cambiogame.com)
     return window.location.origin;
 };
 
@@ -301,7 +284,6 @@ function scheduleReconnect(roomId, playerId) {
  */
 function handleSocketMessage(event) {
     const message = JSON.parse(event.data);
-    console.log('New Update:', message);
 
     // Capture departures before the server update rebuilds the hands. Arrivals
     // use the new layout, including a draw panel that just opened or closed.
@@ -522,13 +504,6 @@ function handleSocketMessage(event) {
 
             renderBoard(message.data.room, playerContext.playerId);
 
-            // Highlight swapped cards (if applicable)
-            const { player1_id, card1_index, player2_id, card2_index } = message.data;
-            if (player1_id !== undefined && card1_index !== undefined &&
-                player2_id !== undefined && card2_index !== undefined) {
-                highlightCard(player1_id, card1_index);
-                highlightCard(player2_id, card2_index);
-            }
             break;
         }
         case 'decision_notification':
@@ -595,7 +570,6 @@ function handleSocketMessage(event) {
             renderBoard(message.data.room, playerContext.playerId);
             break;
         case 'card_being_looked_at':
-            console.log('card_being_looked_at message received', message.data);
             const { player_id: looking_pid, target_player_id: t_pid, card_index: c_idx, duration: look_dur } = message.data;
             if (looking_pid === playerContext.playerId) break;
 
@@ -627,7 +601,6 @@ function handleSocketMessage(event) {
             }, look_dur || 3000);
             break;
         case 'ability_resolution':
-            console.log('ability_resolution received:', message.data);
             const { ability, card, card_index, target_player_id, duration, first, second } = message.data;
             const dur = duration || 3000;
 
@@ -1028,8 +1001,6 @@ function handleCardClick(playerId, cardIndex, isOwnCard) {
             return;
         }
         sendMessage('use_ability', { card_index: cardIndex });
-        selectingTargets = false;
-        pendingAbility = null; // Wait for result
     } else if (pendingAbility === 'peek_other') {
         if (isOwnCard) {
             alert("Please select an OPPONENT'S card.");
@@ -1037,107 +1008,41 @@ function handleCardClick(playerId, cardIndex, isOwnCard) {
             return;
         }
         sendMessage('use_ability', { target_player_id: playerId, card_index: cardIndex });
-        selectingTargets = false;
-        pendingAbility = null;
-    } else if (pendingAbility === 'blind_swap') {
-        if (selectedTargets.length === 1) {
-            notify("Select a second card to swap with.");
-        } else if (selectedTargets.length === 2) {
-            const first = selectedTargets[0];
-            const second = selectedTargets[1];
-            if (first.player_id === second.player_id) {
-                notify('Choose the second card from a different player.');
-                selectedTargets = [first];
-                renderBoard(latestRoomState, playerContext.playerId);
-                return;
-            }
+    } else if (pendingAbility === 'blind_swap' || pendingAbility === 'look_and_swap') {
+        const [first, second] = selectedTargets;
+        if (!second) {
+            notify(pendingAbility === 'blind_swap' ? 'Select a second card to swap with.' : 'Selected 1/2 cards.');
+            return;
+        }
+        if (first.player_id === second.player_id) {
+            notify('Choose the second card from a different player.');
+            selectedTargets = [first];
+            renderBoard(latestRoomState, playerContext.playerId);
+            return;
+        }
+        const caller = latestRoomState.game_state.cambio_caller;
+        if (first.player_id === caller || second.player_id === caller) {
+            alert("One of the targets has called Cambio and is immune!");
+            selectedTargets = [];
+            return;
+        }
 
-            // Immunity Check: Cannot target a player who called Cambio
-            if (latestRoomState.game_state.cambio_caller) {
-                const caller = latestRoomState.game_state.cambio_caller;
-                if (first.player_id === caller || second.player_id === caller) {
-                    alert("One of the targets has called Cambio and is immune!");
-                    selectedTargets = [];
-                    return;
-                }
-            }
-
+        if (pendingAbility === 'blind_swap') {
             sendMessage('use_ability', {
                 source_player_id: first.player_id,
                 source_card_index: first.card_index,
                 target_player_id: second.player_id,
                 target_card_index: second.card_index
             });
-            selectingTargets = false;
-            pendingAbility = null;
-        }
-    } else if (pendingAbility === 'look_and_swap') {
-        if (selectedTargets.length < 2) {
-            notify(`Selected ${selectedTargets.length}/2 cards.`);
         } else {
-            if (selectedTargets[0].player_id === selectedTargets[1].player_id) {
-                notify('Choose the second card from a different player.');
-                selectedTargets = [selectedTargets[0]];
-                renderBoard(latestRoomState, playerContext.playerId);
-                return;
-            }
-
-            // Immunity Check: Cannot target a player who called Cambio
-            if (latestRoomState.game_state.cambio_caller) {
-                const caller = latestRoomState.game_state.cambio_caller;
-                if (selectedTargets[0].player_id === caller || selectedTargets[1].player_id === caller) {
-                    alert("One of the targets has called Cambio and is immune!");
-                    selectedTargets = [];
-                    return;
-                }
-            }
-
-            // Just send the targets. The decision comes later.
-            sendMessage('use_ability', {
-                first_target: selectedTargets[0],
-                second_target: selectedTargets[1]
-            });
-            selectingTargets = false;
-            pendingAbility = null;
+            sendMessage('use_ability', { first_target: first, second_target: second });
         }
-    }
-}
-
-function getVisualOrder(totalCards) {
-    // General N-card layout for 2 rows.
-    // Top Row: Indices 0 to (N/2 - 1)
-    // Bottom Row: Indices N/2 to N-1
-    // CSS Grid (grid-auto-flow: column; rows: 2) fills: Col1(Row1, Row2), Col2(Row1, Row2)...
-    // So DOM Order must be: Top[0], Bottom[0], Top[1], Bottom[1]...
-
-    const indices = [];
-    const half = Math.ceil(totalCards / 2);
-
-    for (let i = 0; i < half; i++) {
-        // Top card in column i
-        if (i < totalCards) indices.push(i);
-        // Bottom card in column i (index i + half)
-        if (i + half < totalCards) indices.push(i + half);
+    } else {
+        return;
     }
 
-    // Sort logic check:
-    // 4 cards (half=2): i=0 -> push(0), push(2). i=1 -> push(1), push(3). Result: [0, 2, 1, 3]. Correct.
-    // 6 cards (half=3): i=0 -> push(0), push(3). i=1 -> push(1), push(4). i=2 -> push(2), push(5). Result: [0, 3, 1, 4, 2, 5]. Correct.
-
-    return indices;
-}
-
-function getOpponentSeatClass(totalOpponents, opponentIndex) {
-    const layouts = {
-        1: ['seat-top-center'],
-        2: ['seat-top-left', 'seat-top-right'],
-        3: ['seat-top-left', 'seat-top-center', 'seat-top-right'],
-        4: ['seat-top-left', 'seat-top-right', 'seat-left-middle', 'seat-right-middle'],
-        5: ['seat-top-left', 'seat-top-center', 'seat-top-right', 'seat-left-middle', 'seat-right-middle']
-    };
-
-    const layout = layouts[totalOpponents];
-    return layout ? layout[opponentIndex] || null : null;
+    selectingTargets = false;
+    pendingAbility = null;
 }
 
 function getTiebreakCardValue(card, numDecks = 1) {
@@ -1213,6 +1118,22 @@ function renderTiebreakPanel(room, yourPlayerId) {
 
 function drawTiebreakCard() {
     sendMessage('tiebreak_draw');
+}
+
+/** Preserve server indices across both rows, including slots emptied by a match. */
+function createHandSlot(index, card) {
+    const button = document.createElement('button');
+    button.dataset.index = index;
+    button.dataset.cardNumber = index + 1;
+    button.style.gridColumn = Math.floor(index / 2) + 1;
+    button.style.gridRow = (index % 2) + 1;
+    if (!card) {
+        button.disabled = true;
+        button.style.border = '1px dashed #ccc';
+        button.style.background = 'transparent';
+        button.style.cursor = 'default';
+    }
+    return button;
 }
 
 /**
@@ -1321,7 +1242,7 @@ function renderBoard(room, yourPlayerId) {
             turnIndicator.style.backgroundColor = '#7E22CE';
             turnIndicator.innerText = `Final Tie-Break · Draw Round ${room.game_state?.tiebreak_round || 1}`;
         } else if (isViewingPhase) {
-            turnIndicator.innerText = 'Memorize your bottom 2 cards! (5 seconds)';
+            turnIndicator.innerText = 'Memorize your bottom row! (5 seconds)';
             turnIndicator.style.backgroundColor = '#FF9800';
         } else if (room.status?.toLowerCase() === GAME_STATUS.GRACE_PERIOD) {
             turnIndicator.style.backgroundColor = '#9C27B0';
@@ -1364,7 +1285,6 @@ function renderBoard(room, yourPlayerId) {
     const cambioContainer = document.getElementById('cambio-container');
     const myHandContainer = document.getElementById('my-hand');
     const opponentsHandsContainer = document.getElementById('opponents-hands');
-    const actionButtons = document.querySelector('.action-buttons');
     const isTiebreak = room.status?.toLowerCase() === GAME_STATUS.TIEBREAK;
     const isPlaying = room.status?.toLowerCase() === GAME_STATUS.PLAYING || room.status?.toLowerCase() === GAME_STATUS.GRACE_PERIOD;
     const isViewingPhase = room.game_state?.viewing_phase;
@@ -1380,7 +1300,6 @@ function renderBoard(room, yourPlayerId) {
         if (cambioContainer) cambioContainer.style.display = 'none';
         if (myHandContainer) myHandContainer.style.display = 'none';
         if (opponentsHandsContainer) opponentsHandsContainer.style.display = 'none';
-        if (actionButtons) actionButtons.style.display = 'none';
         return;
     }
 
@@ -1393,14 +1312,12 @@ function renderBoard(room, yourPlayerId) {
             myHandContainer.classList.toggle('active-seat', room.status === GAME_STATUS.PLAYING && !isViewingPhase && room.game_state.current_turn === yourPlayerId);
         }
         if (opponentsHandsContainer) opponentsHandsContainer.style.display = isViewingPhase ? 'none' : 'block';
-        if (actionButtons) actionButtons.style.display = isViewingPhase ? 'none' : 'flex';
 
         // Draw choice panel - show when we have a pending drawn card
         const drawChoicePanel = document.getElementById('draw-choice-panel');
         const drawnCardDisplay = document.getElementById('drawn-card-display');
         const drawSourceNote = document.getElementById('draw-source-note');
         const discardDrawnBtn = document.getElementById('discard-drawn-btn');
-        const drawCardBtn = document.getElementById('draw-card-btn');
         if (drawChoicePanel && drawnCardDisplay) {
             if (pendingDrawnCard) {
                 drawChoicePanel.hidden = false;
@@ -1425,15 +1342,8 @@ function renderBoard(room, yourPlayerId) {
                         if (drawSourceNote) drawSourceNote.innerText = 'Tap a hand card to swap, or discard your draw.';
                     }
                 }
-
-                if (drawCardBtn) drawCardBtn.disabled = true;
-                const drawDiscardBtn = document.getElementById('draw-discard-btn');
-                if (drawDiscardBtn) drawDiscardBtn.disabled = true;
             } else {
                 drawChoicePanel.hidden = true;
-                if (drawCardBtn) drawCardBtn.disabled = false;
-                const drawDiscardBtn = document.getElementById('draw-discard-btn');
-                if (drawDiscardBtn) drawDiscardBtn.disabled = false;
             }
         }
 
@@ -1549,7 +1459,7 @@ function renderBoard(room, yourPlayerId) {
             cardContainer.className = ''; // reset
             const me = room.players.find((p) => p.player_id === yourPlayerId);
 
-            // Check for viewing phase - show bottom 2 cards for 5 seconds
+            // Check for viewing phase - show the bottom row for 5 seconds
             if (isViewingPhase && !document.getElementById('viewing-timer-active')) {
                 // Mark timer as active to prevent duplicates
                 const marker = document.createElement('div');
@@ -1580,39 +1490,16 @@ function renderBoard(room, yourPlayerId) {
             if (me) {
                 const isAwaitingDrawChoice = !!pendingDrawnCard;
 
-                // Insert cards in index order 0,1,2,3...
-                // We enforce visual layout: Column 1 has Index 0 (Top), Index 1 (Bottom)
-                // Column 2 has Index 2 (Top), Index 3 (Bottom), etc.
                 me.hand.forEach((card, index) => {
-                    const btn = document.createElement('button');
-                    btn.setAttribute('data-index', index);
-                    btn.setAttribute('data-card-number', index + 1);
-
-                    // Explicitly set grid position to prevent reflow issues
-                    const col = Math.floor(index / 2) + 1;
-                    const row = (index % 2) + 1;
-                    btn.style.gridColumn = col;
-                    btn.style.gridRow = row;
-
-                    if (!card) {
-                        // Empty slot (hole)
-                        btn.innerText = "";
-                        btn.disabled = true;
-                        btn.style.border = "1px dashed #ccc";
-                        btn.style.background = "transparent";
-                        btn.style.cursor = "default";
-                    } else {
+                    const btn = createHandSlot(index, card);
+                    if (card) {
                         // Bottom row = odd indices (1, 3, 5...) in column-flow layout
                         const isBottomCard = (index % 2) === 1;
                         const isVisible = (isViewingPhase && isBottomCard) || (activeLookIndicators[yourPlayerId] && activeLookIndicators[yourPlayerId][index] === "PERSIST");
 
-                        // Clear old classes
-                        btn.classList.remove('card-back', 'card-red', 'card-black', 'card-special-king');
-
                         if (isVisible) {
                             renderCardContent(btn, card);
                         } else {
-                            btn.innerHTML = ''; // Clear structure
                             btn.classList.add('card-back');
                             btn.setAttribute('aria-label', `Your face-down card #${index + 1}`);
                             btn.title = isViewingPhase ? (isBottomCard ? 'Memorize this card!' : 'Face down') : (isAwaitingDrawChoice ? `Click to swap with drawn card` : `Card #${index + 1}`);
@@ -1658,24 +1545,19 @@ function renderBoard(room, yourPlayerId) {
             }
         }
 
-        // Opponents' hands - face down, clickable to eliminate when it's your turn
+        // Clockwise seat order starts with the player after the local seat.
         const opponentsContainer = document.getElementById('opponents-container');
         if (opponentsContainer && !isViewingPhase) {
             opponentsContainer.innerHTML = '';
             const mySeat = room.players.findIndex(player => player.player_id === yourPlayerId);
             const opponents = mySeat < 0 ? room.players : [...room.players.slice(mySeat + 1), ...room.players.slice(0, mySeat)];
-            opponentsContainer.dataset.layout = opponents.length <= 5 ? 'table' : 'grid';
             opponentsContainer.classList.toggle('shared-row', opponents.length > 1);
             const mustResolveDraw = !!pendingDrawnCard;
-            opponents.forEach((player, opponentIndex) => {
+            opponents.forEach(player => {
                 const section = document.createElement('div');
                 section.className = 'opponent-hand';
                 section.dataset.playerId = player.player_id;
                 section.classList.toggle('active-seat', room.status === GAME_STATUS.PLAYING && room.game_state.current_turn === player.player_id);
-                const seatClass = getOpponentSeatClass(opponents.length, opponentIndex);
-                if (seatClass) {
-                    section.classList.add(seatClass);
-                }
                 const nameEl = document.createElement('div');
                 nameEl.className = 'opponent-name';
                 nameEl.innerText = player.username + (player.is_connected ? ' ●' : ' ● reconnecting…');
@@ -1690,38 +1572,19 @@ function renderBoard(room, yourPlayerId) {
                 cardsDiv.className = 'opponent-cards';
                 section.style.setProperty('--card-columns', Math.max(1, Math.ceil(player.hand.length / 2)));
 
-                // Insert in index order - enforce column-major layout
-                player.hand.forEach((_, index) => {
-                    const card = player.hand[index];
-                    const btn = document.createElement('button');
-                    btn.setAttribute('data-index', index);
-                    btn.setAttribute('data-card-number', index + 1);
-
-                    // Explicitly set grid position to prevent reflow issues
-                    const col = Math.floor(index / 2) + 1;
-                    const row = (index % 2) + 1;
-                    btn.style.gridColumn = col;
-                    btn.style.gridRow = row;
-
-                    if (!card) {
-                        // Empty slot
-                        btn.innerText = "";
-                        btn.disabled = true;
-                        btn.style.border = "1px dashed #ccc";
-                        btn.style.background = "transparent";
-                        btn.style.cursor = "default";
-                    } else {
+                player.hand.forEach((card, index) => {
+                    const btn = createHandSlot(index, card);
+                    if (card) {
                         const isRevealed = (activeLookIndicators[player.player_id] && activeLookIndicators[player.player_id][index] === "PERSIST");
                         if (isRevealed) {
                             renderCardContent(btn, card);
                             btn.style.backgroundColor = "white";
-                            btn.classList.remove('card-back');
                         } else {
                             btn.innerText = '🂠';
                             btn.classList.add('card-back');
                             btn.setAttribute('aria-label', `${player.username}’s face-down card #${index + 1}`);
                         }
-                        btn.title = !mustResolveDraw ? `Try to eliminate ${player.username}'s card #${index + 1} (must match discard)` : (mustResolveDraw ? 'Resolve your drawn card first' : 'Face down');
+                        btn.title = !mustResolveDraw ? `Try to eliminate ${player.username}'s card #${index + 1} (must match discard)` : 'Resolve your drawn card first';
                     }
 
                     // Priority 1: Selecting targets (Abilities)
@@ -2156,7 +2019,7 @@ function leaveRoom() {
 }
 
 /**
- * Clear local state and return the browser UI to the lobby.
+ * Clear the current round’s move history, private reveal, and in-flight cards.
  */
 function clearTableActivity() {
     clearTimeout(tableNoticeTimer);
@@ -2170,6 +2033,7 @@ function clearTableActivity() {
     clearTableMotion();
 }
 
+/** Close the socket, forget the saved seat, and show the lobby. */
 function resetToLobby() {
     clearTableActivity();
     clearTurnTimerDisplay();
@@ -2211,8 +2075,7 @@ function resetToLobby() {
     updateStatus('Left room');
 }
 
-function notify(text, duration = 3000) { // Set default duration to 3000ms
-    console.log(text);
+function notify(text, duration = 3000) {
     const notice = document.getElementById('table-notice');
     clearTimeout(tableNoticeTimer);
     notice.textContent = text;
@@ -2305,19 +2168,6 @@ function fallbackCopy(text, onSuccess) {
     }
 
     document.body.removeChild(textarea);
-}
-
-async function handleJoin() {
-    const usernameInput = document.getElementById('username');
-    const roomInput = document.getElementById('room-id');
-    const username = usernameInput ? usernameInput.value.trim() : '';
-    const roomId = roomInput ? roomInput.value.trim() : null;
-    try {
-        await joinGame(username, roomId || null);
-        updateStatus(`Joined room ${playerContext.roomId}`);
-    } catch (error) {
-        alert(error.message);
-    }
 }
 
 async function handleCreateRoom() {
@@ -2445,28 +2295,6 @@ function tallyScores() {
     sendMessage('tally_scores');
 }
 
-window.tallyScores = tallyScores;
-window.joinGame = joinGame;
-window.handleJoin = handleJoin;
-window.handleCreateRoom = handleCreateRoom;
-window.handlePracticeBot = handlePracticeBot;
-window.handleJoinRoom = handleJoinRoom;
-window.drawCard = drawCard;
-window.drawFromDiscard = drawFromDiscard;
-window.drawTiebreakCard = drawTiebreakCard;
-window.playCard = playCard;
-// window.eliminateCard = eliminateCard; // Removed direct access
-window.resolveDraw = resolveDraw;
-window.callCambio = callCambio;
-window.copyRoomId = copyRoomId;
-window.startGame = startGame;
-window.playAgain = playAgain;
-window.shareGameResult = shareGameResult;
-window.skipAbility = skipAbility;
-window.updateRoomSettings = updateRoomSettings;
-window.leaveRoom = leaveRoom;
-window.addBotToRoom = addBotToRoom;
-
 window.addEventListener('DOMContentLoaded', () => {
     // A refresh (or a tab that was briefly backgrounded and dropped its
     // connection) should rejoin the same seat automatically rather than
@@ -2494,18 +2322,6 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 /**
- * Temporarily highlight a card that was swapped or otherwise affected.
- */
-function highlightCard(pid, idx, duration = 3000) {
-    const btn = findCardElement(pid, idx);
-    if (btn) {
-        btn.classList.add('swapped-highlight');
-        setTimeout(() => btn.classList.remove('swapped-highlight'), duration);
-    }
-}
-
-
-/**
  * Locate a rendered card button for animation and visual indicators.
  */
 function findCardElement(pid, idx) {
@@ -2531,6 +2347,7 @@ function heldCard(playerId) {
         : `.opponent-hand[data-player-id="${CSS.escape(playerId)}"] .held-card`;
 }
 
+/** Capture source slots before rendering. Only publicly discarded cards travel face up. */
 function captureTableMoves({ type, data }) {
     if (!data || !latestRoomState) return [];
     const discard = '#top-card';
