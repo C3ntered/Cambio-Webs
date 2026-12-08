@@ -2032,6 +2032,7 @@ class GameRoomManager:
             "type": "card_played",
             "data": {
                 "player_id": bot.player_id,
+                "card_index": card_index,
                 "card": played_card.model_dump(mode="json"),
                 "room": room.model_dump(mode="json")
             }
@@ -2246,9 +2247,10 @@ class GameRoomManager:
         else:
             room.game_state.discard_pile.append(drawn_card)
             await self.broadcast_to_room(room_id, {
-                "type": "bot_action",
+                "type": "draw_discarded",
                 "data": {
-                    "message": f"{bot.username} discarded a drawn card.",
+                    "player_id": bot.player_id,
+                    "card": drawn_card.model_dump(mode="json"),
                     "room": room.model_dump(mode="json")
                 }
             })
@@ -2715,7 +2717,8 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
                     "type": "card_played",
                     "data": {
                         "player_id": player_id,
-                        "card": card.model_dump(mode='json'),
+                        "card_index": hand_index,
+                        "card": played_card.model_dump(mode='json'),
                         "room": room.model_dump(mode='json')
                     }
                 })
@@ -2914,6 +2917,15 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str):
                     room.game_state.discard_pile.append(card)
                     player.pending_drawn_card = None
                     
+                    await room_manager.broadcast_to_room(room_id, {
+                        "type": "draw_discarded",
+                        "data": {
+                            "player_id": player_id,
+                            "card": card.model_dump(mode="json"),
+                            "room": room.model_dump(mode="json")
+                        }
+                    })
+
                     # Check for ability
                     ability_name = get_card_ability(card)
                     if ability_name:

@@ -124,16 +124,13 @@ let selectingTargets = false; // Mode for selecting targets
 let selectedTargets = [];     // Targets selected so far
 let pendingSwapDecision = false; // Mode for deciding whether to swap
 let eliminationTarget = null; // Target for elimination (waiting for replacement card selection)
-let isAnimating = false;
+let holdingPlayerId = null;
+let privateReveal = null;
+let tableNoticeTimer = null;
 let activeLookIndicators = {}; // State of cards being looked at
 const actionHistory = [];
 let turnTimerInterval = null;
 let turnGraceInterval = null;
-
-// Keep draw swaps slow enough for every player to see the hand slot being
-// replaced before either card moves.
-const DRAW_SWAP_STAGE_MS = 350;
-const DRAW_SWAP_TRAVEL_MS = 1200;
 
 /**
  * Build a shareable direct-join URL for a room code.
@@ -306,29 +303,39 @@ function handleSocketMessage(event) {
     const message = JSON.parse(event.data);
     console.log('New Update:', message);
 
+    // Capture departures before the server update rebuilds the hands. Arrivals
+    // use the new layout, including a draw panel that just opened or closed.
+    const moves = captureTableMoves(message);
     switch (message.type) {
         case 'heartbeat':
             sendMessage('heartbeat_ack', { received_at: new Date().toISOString() });
             break;
 
         case 'game_state':
-            // Just update board, no notification
             latestRoomState = message.data.room;
+            pendingDrawnCard = getCurrentPlayerState()?.pending_drawn_card || null;
+            holdingPlayerId = latestRoomState.players.find(p => p.pending_drawn_card)?.player_id || null;
             renderBoard(message.data.room, message.data.your_player_id || playerContext.playerId);
             break;
 
         case 'card_played':
-            if (message.data.player_id !== playerContext.playerId) {
-                // Try to construct a message since backend doesn't send one
-                const p = message.data.room.players.find(p => p.player_id === message.data.player_id);
-                const name = p ? p.username : 'Unknown';
-                const card = message.data.card ? formatCard(message.data.card) : 'a card';
-                notify(`${name} played ${card}`);
-                recordAction(`${name} played ${card}`, 'alert');
+        case 'draw_discarded': {
+            const { player_id, card, card_index, room } = message.data;
+            const ownAction = player_id === playerContext.playerId;
+            const actor = ownAction ? 'You' : room.players.find(p => p.player_id === player_id)?.username || 'Someone';
+            const fromSlot = Number.isInteger(card_index) ? ` from slot #${card_index + 1}` : '';
+            const caption = message.type === 'draw_discarded'
+                ? `${actor} discarded ${formatCard(card)}.`
+                : `${actor} matched ${formatCard(card)}${fromSlot}.`;
+            if (message.type === 'draw_discarded') {
+                holdingPlayerId = null;
+                if (ownAction) pendingDrawnCard = null;
             }
-            latestRoomState = message.data.room;
-            renderBoard(message.data.room, message.data.your_player_id || playerContext.playerId);
+            notify(caption);
+            recordAction(caption, 'alert');
+            renderBoard(room, playerContext.playerId);
             break;
+        }
 
         case 'card_eliminated':
         case 'player_penalty_draw':
@@ -345,6 +352,7 @@ function handleSocketMessage(event) {
             break;
 
         case 'player_drew_card':
+            holdingPlayerId = message.data.player_id;
             if (message.data.player_id !== playerContext.playerId) {
                 const p = message.data.room.players.find(p => p.player_id === message.data.player_id);
                 const name = p ? p.username : 'Unknown';
@@ -504,6 +512,7 @@ function handleSocketMessage(event) {
             renderBoard(message.data.room, message.data.your_player_id || playerContext.playerId);
             break;
         case 'game_reset': {
+            clearTableActivity();
             notify(message.data.message);
             latestRoomState = message.data.room;
 
@@ -529,6 +538,10 @@ function handleSocketMessage(event) {
         case 'game_started':
         case 'round_started':
         case 'turn_ended':
+            if (message.type === 'game_started' || message.type === 'round_started') {
+                clearTableActivity();
+            }
+            holdingPlayerId = null;
             pendingDrawnCard = null;
             pendingAbility = null;
             selectingTargets = false;
@@ -537,12 +550,7 @@ function handleSocketMessage(event) {
             eliminationTarget = null;
             clearPersistentLookIndicators();
             latestRoomState = message.data.room;
-            // A swap is followed by turn_ended immediately. Keep the old
-            // board in place until the exchange finishes so its highlighted
-            // replacement slot is not erased halfway through the animation.
-            if (!(message.type === 'turn_ended' && isAnimating)) {
-                renderBoard(message.data.room, message.data.your_player_id || playerContext.playerId);
-            }
+            renderBoard(latestRoomState, playerContext.playerId);
             break;
         case 'wrong_sacrifice_penalty':
             pendingDrawnCard = null;
@@ -559,58 +567,22 @@ function handleSocketMessage(event) {
             notify(message.data.message);
             recordAction(message.data.message, 'swap');
 
-            const { player1_id: giverId, card1_index: giverIndex, player2_id: recipientId, card2_index: recipientIndex } = message.data;
-
-            const finishReplacement = () => {
-                latestRoomState = message.data.room;
-                renderBoard(latestRoomState, playerContext.playerId);
-                if (giverId !== undefined) highlightCard(giverId, giverIndex);
-                if (recipientId !== undefined) highlightCard(recipientId, recipientIndex);
-            };
-
-            if (giverId !== undefined && giverIndex !== undefined && recipientId !== undefined && recipientIndex !== undefined) {
-                animateHandTransfer(giverId, giverIndex, recipientId, recipientIndex, finishReplacement);
-            } else {
-                finishReplacement();
-            }
+            renderBoard(message.data.room, playerContext.playerId);
             break;
         }
         case 'cards_swapped':
-            console.log('cards_swapped message received', message.data);
-            pendingDrawnCard = null; // Ensure draw state is cleared
+            pendingDrawnCard = null;
+            holdingPlayerId = null;
             notify(message.data.message || 'Cards were swapped');
             recordAction(message.data.message || 'Cards were swapped', 'swap');
-
-            const { player1_id, card1_index, player2_id, card2_index } = message.data;
-
-            const finishSwap = () => {
-                // Only update state if the incoming message is not stale compared to current state
-                if (!latestRoomState || !latestRoomState.game_state ||
-                    message.data.room.game_state.turn_number >= latestRoomState.game_state.turn_number) {
-                    latestRoomState = message.data.room;
-                }
-                // Always render the LATEST state
-                renderBoard(latestRoomState, playerContext.playerId);
-
-                // Highlight swapped cards
-                if (player1_id !== undefined && card1_index !== undefined) highlightCard(player1_id, card1_index);
-                if (player2_id !== undefined && card2_index !== undefined) highlightCard(player2_id, card2_index);
-            };
-
-            if (player1_id !== undefined && card1_index !== undefined && player2_id !== undefined && card2_index !== undefined) {
-                animateSwap(player1_id, card1_index, player2_id, card2_index, finishSwap);
-            } else if (player1_id !== undefined && card1_index !== undefined && message.data.draw_source) {
-                animateDrawSwap(player1_id, card1_index, message.data.draw_source, finishSwap);
-            } else {
-                finishSwap();
-            }
+            renderBoard(message.data.room, playerContext.playerId);
             break;
         case 'card_drawn':
             pendingDrawnCard = message.data.card;
             latestRoomState = message.data.room;
             const drawSource = message.data.source === 'discard' ? 'discard pile' : 'deck';
-            notify(`You drew ${formatCard(message.data.card)}. Choose: swap with a hand card or discard.`);
-            recordAction(`You drew ${formatCard(message.data.card)} from the ${drawSource}`, 'draw');
+            notify(`You drew ${formatCard(message.data.card)} from the ${drawSource}.`);
+            recordAction(`You drew from the ${drawSource}.`, 'draw');
             renderBoard(message.data.room, playerContext.playerId);
             break;
         case 'ability_opportunity':
@@ -632,7 +604,7 @@ function handleSocketMessage(event) {
             activeLookIndicators[t_pid][c_idx] = true;
 
             // Apply immediately
-            const lookedBtn = findCardElement(t_pid, c_idx, latestRoomState, playerContext.playerId);
+            const lookedBtn = findCardElement(t_pid, c_idx);
             if (lookedBtn) {
                 lookedBtn.classList.add('being-looked-at');
             } else {
@@ -640,14 +612,17 @@ function handleSocketMessage(event) {
             }
 
             const pName = latestRoomState.players.find(p => p.player_id === looking_pid)?.username || 'Someone';
-            notify(`${pName} is looking at a card...`, 2000);
+            const owner = t_pid === playerContext.playerId ? 'your' : `${getPlayerName(t_pid)}’s`;
+            const peekCaption = `${pName} peeked at ${owner} card #${c_idx + 1}.`;
+            notify(peekCaption, look_dur || 3000);
+            recordAction(peekCaption);
 
             // Remove after duration
             setTimeout(() => {
                 if (activeLookIndicators[t_pid]) {
                     delete activeLookIndicators[t_pid][c_idx];
                 }
-                const btn = findCardElement(t_pid, c_idx, latestRoomState, playerContext.playerId);
+                const btn = findCardElement(t_pid, c_idx);
                 if (btn) btn.classList.remove('being-looked-at');
             }, look_dur || 3000);
             break;
@@ -656,72 +631,8 @@ function handleSocketMessage(event) {
             const { ability, card, card_index, target_player_id, duration, first, second } = message.data;
             const dur = duration || 3000;
 
-            const animateReveal = (pid, idx, cardData) => {
-                const btn = findCardElement(pid, idx, latestRoomState, playerContext.playerId);
-                if (!btn) {
-                    console.warn('animateReveal: Button not found for', pid, idx);
-                    console.warn('latestRoomState:', latestRoomState);
-                    console.warn('DOM container:', pid === playerContext.playerId ? 'card-container' : 'opponents-container');
-                    return;
-                }
-
-                // Store original state
-                const originalHTML = btn.innerHTML;
-                const originalClasses = btn.className;
-                const originalBackground = btn.style.background;
-
-                // Step 1: Flip out (hide back)
-                btn.classList.add('flipping-out');
-                setTimeout(() => {
-                    // Step 2: Show card face
-                    btn.classList.remove('flipping-out');
-                    btn.classList.remove('card-back');
-                    renderCardContent(btn, cardData);
-                    btn.style.backgroundColor = 'white';
-                    btn.classList.add('flipping-in');
-
-                    // Add glow effect to emphasize the reveal
-                    btn.style.boxShadow = '0 0 20px 5px rgba(255, 215, 0, 0.8)';
-
-                    setTimeout(() => {
-                        // Step 3: Hold the reveal
-                        btn.classList.remove('flipping-in');
-
-                        setTimeout(() => {
-                            // Step 4: Flip back out
-                            btn.classList.add('flipping-out');
-
-                            setTimeout(() => {
-                                // Step 5: Restore to card back
-                                btn.classList.remove('flipping-out');
-                                btn.innerHTML = originalHTML || '';
-                                btn.className = originalClasses || '';
-                                btn.style.background = originalBackground || '';
-                                btn.style.boxShadow = '';
-
-                                // If it was a card back, restore it
-                                if (!originalHTML || originalHTML.trim() === '🂠' || originalHTML === '') {
-                                    btn.classList.add('card-back');
-                                    btn.innerText = '🂠';
-                                }
-
-                                btn.classList.add('flipping-in');
-                                setTimeout(() => btn.classList.remove('flipping-in'), 300);
-                            }, 300);
-                        }, dur - 600); // Subtract the animation times
-                    }, 300);
-                }, 300);
-            };
-
             if (ability === 'peek_self' || ability === 'peek_other') {
-                // Make sure the board is rendered before trying to animate
-                if (latestRoomState) {
-                    renderBoard(latestRoomState, playerContext.playerId);
-                }
-                // Use setTimeout to ensure DOM has updated
-                setTimeout(() => {
-                    animateReveal(target_player_id, card_index, card);
-                }, 50);
+                revealCardTemporarily(target_player_id, card_index, card, dur, 'private-peek');
                 const targetName = latestRoomState?.players.find(p => p.player_id === target_player_id)?.username || 'Unknown';
                 notify(`You peeked at ${targetName}'s card #${card_index + 1}: ${formatCard(card)}`, dur);
             } else if (ability === 'look_and_swap' && first && second) {
@@ -844,6 +755,7 @@ function handleSocketMessage(event) {
         default:
             console.warn('Unhandled message', message);
     }
+    playTableMoves(moves);
 }
 
 /**
@@ -921,9 +833,6 @@ function resolveDraw(action, cardIndex) {
     if (action === 'swap' && cardIndex !== undefined) {
         payload.card_index = cardIndex;
     }
-    if (action === 'discard' && pendingDrawnCard) {
-        recordAction(`You discarded ${formatCard(pendingDrawnCard)}`, 'alert');
-    }
     sendMessage('resolve_draw', payload);
 }
 
@@ -961,19 +870,31 @@ function getPlayerName(playerId) {
     return latestRoomState?.players?.find(p => p.player_id === playerId)?.username || 'player';
 }
 
-function revealCardTemporarily(playerId, cardIndex, card, duration = 3000) {
-    if (!activeLookIndicators[playerId]) activeLookIndicators[playerId] = {};
-    activeLookIndicators[playerId][cardIndex] = 'PERSIST';
+function revealCardTemporarily(playerId, cardIndex, card, duration = 3000, cue = 'wrong-guess-reveal') {
+    const reveal = { playerId, cardIndex, card, cue, expires: Date.now() + duration };
+    privateReveal = reveal;
     renderBoard(latestRoomState, playerContext.playerId);
-    const button = findCardElement(playerId, cardIndex, latestRoomState, playerContext.playerId);
-    if (button) {
-        renderCardContent(button, card);
-        button.classList.add('wrong-guess-reveal');
-    }
     setTimeout(() => {
-        if (activeLookIndicators[playerId]) delete activeLookIndicators[playerId][cardIndex];
+        if (privateReveal !== reveal) return;
+        privateReveal = null;
         renderBoard(latestRoomState, playerContext.playerId);
     }, duration);
+}
+
+function applyPrivateReveal(room) {
+    if (!privateReveal) return;
+    const { playerId, cardIndex, card, cue, expires } = privateReveal;
+    const current = room.players.find(p => p.player_id === playerId)?.hand[cardIndex];
+    if (!current || current.rank !== card.rank || current.suit !== card.suit || Date.now() >= expires) {
+        privateReveal = null;
+        return;
+    }
+    const button = findCardElement(playerId, cardIndex);
+    if (button) {
+        button.classList.remove('card-back');
+        button.classList.add(cue);
+        renderCardContent(button, card);
+    }
 }
 
 function showCambioAnnouncement(message) {
@@ -1074,6 +995,19 @@ function startAbilitySelection(ability) {
 
         desc.innerText = instructions;
     }
+}
+
+// Show which slots can be tapped at this step of a peek or two-player swap.
+function markAbilityTarget(button, playerId, index) {
+    const own = playerId === playerContext.playerId;
+    const first = selectedTargets[0];
+    const swap = pendingAbility === 'blind_swap' || pendingAbility === 'look_and_swap';
+    const eligible = swap
+        ? playerId !== latestRoomState.game_state.cambio_caller && first?.player_id !== playerId
+        : (pendingAbility === 'peek_self' ? own : !own);
+    button.disabled = !eligible;
+    button.classList.toggle('selectable-slot', eligible);
+    button.classList.toggle('chosen-slot', first?.player_id === playerId && first.card_index === index);
 }
 
 /**
@@ -1289,10 +1223,6 @@ function drawTiebreakCard() {
  * same authoritative room model.
  */
 function renderBoard(room, yourPlayerId) {
-    if (isAnimating) {
-        console.log('Skipping render due to animation');
-        return;
-    }
     if (!room) {
         return;
     }
@@ -1305,6 +1235,7 @@ function renderBoard(room, yourPlayerId) {
         board.style.display = 'block';
         if (title) title.style.display = 'none';
         document.body.classList.add('in-game');
+        board.classList.toggle('table-live', [GAME_STATUS.PLAYING, GAME_STATUS.GRACE_PERIOD].includes(room.status));
     }
 
     // Update room ID display
@@ -1414,9 +1345,10 @@ function renderBoard(room, yourPlayerId) {
             const currentPlayer = room.players.find((p) => p.player_id === room.game_state.current_turn);
             if (currentPlayer) {
                 if (currentPlayer.player_id === yourPlayerId) {
-                    turnIndicator.innerText = 'Your turn';
+                    turnIndicator.innerText = hasPendingDraw(room) || hasBlockedTurnInteraction(room)
+                        ? 'Your turn' : 'Your turn · Draw a card';
                 } else {
-                    turnIndicator.innerText = `Waiting for ${currentPlayer.username}${currentPlayer.is_bot ? ' (Bot)' : ''}`;
+                    turnIndicator.innerText = `${currentPlayer.username}’s turn`;
                 }
                 startTurnTimerDisplay(room, turnIndicator);
                 startTurnGraceDisplay(room, turnIndicator);
@@ -1456,7 +1388,10 @@ function renderBoard(room, yourPlayerId) {
         if (discardPileContainer) discardPileContainer.style.display = isViewingPhase ? 'none' : 'block';
         if (deckPileContainer) deckPileContainer.style.display = isViewingPhase ? 'none' : 'block';
         if (cambioContainer) cambioContainer.style.display = isViewingPhase ? 'none' : 'block';
-        if (myHandContainer) myHandContainer.style.display = 'block';
+        if (myHandContainer) {
+            myHandContainer.style.display = 'block';
+            myHandContainer.classList.toggle('active-seat', room.status === GAME_STATUS.PLAYING && !isViewingPhase && room.game_state.current_turn === yourPlayerId);
+        }
         if (opponentsHandsContainer) opponentsHandsContainer.style.display = isViewingPhase ? 'none' : 'block';
         if (actionButtons) actionButtons.style.display = isViewingPhase ? 'none' : 'flex';
 
@@ -1468,7 +1403,7 @@ function renderBoard(room, yourPlayerId) {
         const drawCardBtn = document.getElementById('draw-card-btn');
         if (drawChoicePanel && drawnCardDisplay) {
             if (pendingDrawnCard) {
-                drawChoicePanel.style.display = 'block';
+                drawChoicePanel.hidden = false;
                 drawnCardDisplay.innerHTML = '';
                 const drawnPreview = document.createElement('div');
                 drawnPreview.className = 'game-card drawn-card-preview';
@@ -1483,26 +1418,11 @@ function renderBoard(room, yourPlayerId) {
                     if (me && me.last_draw_source === 'discard') {
                         discardDrawnBtn.style.display = 'none';
                         if (drawSourceNote) {
-                            drawSourceNote.innerText = 'You drew from the discard pile. Click one of your hand cards to swap.';
-                        }
-                        // Add note
-                        let note = document.getElementById('swap-only-note');
-                        if (!note) {
-                            note = document.createElement('p');
-                            note.id = 'swap-only-note';
-                            note.style.color = 'red';
-                            note.innerText = 'You must swap when drawing from discard pile.';
-                            drawChoicePanel.appendChild(note);
-                        } else {
-                            note.style.display = 'block';
+                            drawSourceNote.innerText = 'Tap a card in your hand to swap.';
                         }
                     } else {
                         discardDrawnBtn.style.display = 'inline-block';
-                        if (drawSourceNote) {
-                            drawSourceNote.innerText = 'Click one of your hand cards to swap, or discard the drawn card.';
-                        }
-                        const note = document.getElementById('swap-only-note');
-                        if (note) note.style.display = 'none';
+                        if (drawSourceNote) drawSourceNote.innerText = 'Tap a hand card to swap, or discard your draw.';
                     }
                 }
 
@@ -1510,7 +1430,7 @@ function renderBoard(room, yourPlayerId) {
                 const drawDiscardBtn = document.getElementById('draw-discard-btn');
                 if (drawDiscardBtn) drawDiscardBtn.disabled = true;
             } else {
-                drawChoicePanel.style.display = 'none';
+                drawChoicePanel.hidden = true;
                 if (drawCardBtn) drawCardBtn.disabled = false;
                 const drawDiscardBtn = document.getElementById('draw-discard-btn');
                 if (drawDiscardBtn) drawDiscardBtn.disabled = false;
@@ -1694,6 +1614,7 @@ function renderBoard(room, yourPlayerId) {
                         } else {
                             btn.innerHTML = ''; // Clear structure
                             btn.classList.add('card-back');
+                            btn.setAttribute('aria-label', `Your face-down card #${index + 1}`);
                             btn.title = isViewingPhase ? (isBottomCard ? 'Memorize this card!' : 'Face down') : (isAwaitingDrawChoice ? `Click to swap with drawn card` : `Card #${index + 1}`);
                         }
                     }
@@ -1705,12 +1626,11 @@ function renderBoard(room, yourPlayerId) {
                                 e.stopPropagation(); // Stop bubbling
                                 handleCardClick(yourPlayerId, index, true);
                             });
-                            btn.style.borderColor = "#00acc1";
-                            btn.style.cursor = "pointer";
-                            btn.innerText = "🎯";
+                            markAbilityTarget(btn, yourPlayerId, index);
                         }
                         // Priority 2: Swapping drawn card (Draw phase)
                         else if (isAwaitingDrawChoice) {
+                            btn.classList.add('selectable-slot');
                             btn.addEventListener('click', () => resolveDraw('swap', index));
                         }
                         // Priority 3: Selecting replacement card for elimination
@@ -1742,12 +1662,16 @@ function renderBoard(room, yourPlayerId) {
         const opponentsContainer = document.getElementById('opponents-container');
         if (opponentsContainer && !isViewingPhase) {
             opponentsContainer.innerHTML = '';
-            const opponents = room.players.filter(player => player.player_id !== yourPlayerId);
+            const mySeat = room.players.findIndex(player => player.player_id === yourPlayerId);
+            const opponents = mySeat < 0 ? room.players : [...room.players.slice(mySeat + 1), ...room.players.slice(0, mySeat)];
             opponentsContainer.dataset.layout = opponents.length <= 5 ? 'table' : 'grid';
+            opponentsContainer.classList.toggle('shared-row', opponents.length > 1);
             const mustResolveDraw = !!pendingDrawnCard;
             opponents.forEach((player, opponentIndex) => {
                 const section = document.createElement('div');
                 section.className = 'opponent-hand';
+                section.dataset.playerId = player.player_id;
+                section.classList.toggle('active-seat', room.status === GAME_STATUS.PLAYING && room.game_state.current_turn === player.player_id);
                 const seatClass = getOpponentSeatClass(opponents.length, opponentIndex);
                 if (seatClass) {
                     section.classList.add(seatClass);
@@ -1755,6 +1679,12 @@ function renderBoard(room, yourPlayerId) {
                 const nameEl = document.createElement('div');
                 nameEl.className = 'opponent-name';
                 nameEl.innerText = player.username + (player.is_connected ? ' ●' : ' ● reconnecting…');
+                if (holdingPlayerId === player.player_id) {
+                    const held = document.createElement('span');
+                    held.className = 'held-card';
+                    held.setAttribute('aria-label', 'Holding a drawn card');
+                    nameEl.appendChild(held);
+                }
                 section.appendChild(nameEl);
                 const cardsDiv = document.createElement('div');
                 cardsDiv.className = 'opponent-cards';
@@ -1789,6 +1719,7 @@ function renderBoard(room, yourPlayerId) {
                         } else {
                             btn.innerText = '🂠';
                             btn.classList.add('card-back');
+                            btn.setAttribute('aria-label', `${player.username}’s face-down card #${index + 1}`);
                         }
                         btn.title = !mustResolveDraw ? `Try to eliminate ${player.username}'s card #${index + 1} (must match discard)` : (mustResolveDraw ? 'Resolve your drawn card first' : 'Face down');
                     }
@@ -1799,9 +1730,7 @@ function renderBoard(room, yourPlayerId) {
                             e.stopPropagation(); // Stop bubbling
                             handleCardClick(player.player_id, index, false);
                         });
-                        btn.style.borderColor = "#00acc1";
-                        btn.style.cursor = "pointer";
-                        btn.innerText = "🎯";
+                        markAbilityTarget(btn, player.player_id, index);
                     }
                     // Priority 2: Elimination (Normal phase, if no draw pending)
                     else if (!mustResolveDraw && !pendingSwapDecision) {
@@ -1879,6 +1808,7 @@ function renderBoard(room, yourPlayerId) {
     }
 
     applyIndicators();
+    if (isPlaying) applyPrivateReveal(room);
 }
 
 function startTurnGraceDisplay(room, container) {
@@ -2047,6 +1977,7 @@ function buildResultShareText(room) {
  */
 function renderCardContent(element, card) {
     element.innerHTML = '';
+    element.setAttribute('aria-label', formatCard(card));
 
     // Add color classes
     const color = getCardColor(card);
@@ -2097,6 +2028,7 @@ function renderCardContent(element, card) {
  */
 function recordAction(text, type = 'info') {
     if (!text) return;
+    document.getElementById('last-table-action').textContent = text;
     actionHistory.unshift({
         text,
         type,
@@ -2226,7 +2158,20 @@ function leaveRoom() {
 /**
  * Clear local state and return the browser UI to the lobby.
  */
+function clearTableActivity() {
+    clearTimeout(tableNoticeTimer);
+    holdingPlayerId = null;
+    privateReveal = null;
+    actionHistory.length = 0;
+    document.getElementById('notifications').replaceChildren();
+    document.getElementById('last-table-action').textContent = '';
+    document.getElementById('table-notice').textContent = '';
+    document.getElementById('action-history-toggle').open = !window.matchMedia('(max-width: 768px), (pointer: coarse) and (max-height: 500px)').matches;
+    clearTableMotion();
+}
+
 function resetToLobby() {
+    clearTableActivity();
     clearTurnTimerDisplay();
     intentionalDisconnect = true;
     clearSession();
@@ -2268,6 +2213,10 @@ function resetToLobby() {
 
 function notify(text, duration = 3000) { // Set default duration to 3000ms
     console.log(text);
+    const notice = document.getElementById('table-notice');
+    clearTimeout(tableNoticeTimer);
+    notice.textContent = text;
+    if (duration) tableNoticeTimer = setTimeout(() => { notice.textContent = ''; }, duration);
     const area = document.getElementById('notifications');
     if (area) {
         const item = document.createElement('div');
@@ -2548,7 +2497,7 @@ window.addEventListener('DOMContentLoaded', () => {
  * Temporarily highlight a card that was swapped or otherwise affected.
  */
 function highlightCard(pid, idx, duration = 3000) {
-    const btn = findCardElement(pid, idx, latestRoomState, playerContext.playerId);
+    const btn = findCardElement(pid, idx);
     if (btn) {
         btn.classList.add('swapped-highlight');
         setTimeout(() => btn.classList.remove('swapped-highlight'), duration);
@@ -2559,323 +2508,114 @@ function highlightCard(pid, idx, duration = 3000) {
 /**
  * Locate a rendered card button for animation and visual indicators.
  */
-function findCardElement(pid, idx, roomState, myPlayerId) {
+function findCardElement(pid, idx) {
     // Check if idx is undefined or null
     if (idx === undefined || idx === null) {
         console.warn('findCardElement: Invalid index', idx);
         return null;
     }
 
-    // Find the player object
-    const player = roomState.players.find(p => p.player_id === pid);
-    if (!player) {
-        console.warn('findCardElement: Player not found', pid);
-        return null;
-    }
+    return document.querySelector(handSlot(pid, idx));
+}
 
-    let container = null;
+function handSlot(playerId, index) {
+    const hand = playerId === playerContext.playerId
+        ? '#card-container'
+        : `.opponent-hand[data-player-id="${CSS.escape(playerId)}"] .opponent-cards`;
+    return `${hand} button[data-index="${index}"]`;
+}
 
-    if (pid === myPlayerId) {
-        container = document.getElementById('card-container');
-    } else {
-        // Find opponent container
-        const oppContainer = document.getElementById('opponents-container');
-        if (oppContainer) {
-            // Re-derive index logic used in renderBoard
-            const opponents = roomState.players.filter(p => p.player_id !== myPlayerId);
-            const oppIndex = opponents.findIndex(p => p.player_id === pid);
+function heldCard(playerId) {
+    return playerId === playerContext.playerId
+        ? '#drawn-card-display .game-card'
+        : `.opponent-hand[data-player-id="${CSS.escape(playerId)}"] .held-card`;
+}
 
-            if (oppIndex !== -1 && oppContainer.children[oppIndex]) {
-                container = oppContainer.children[oppIndex].querySelector('.opponent-cards');
-            }
+function captureTableMoves({ type, data }) {
+    if (!data || !latestRoomState) return [];
+    const discard = '#top-card';
+    const pile = (data.draw_source || data.source) === 'discard' ? discard : '#deck-card';
+    const moves = [];
+    const add = (from, to, label, face = null) => {
+        const rect = document.querySelector(from)?.getBoundingClientRect();
+        if (rect?.width && rect.height) moves.push({ rect, to, label, face });
+    };
+    if (type === 'card_drawn' || type === 'player_drew_card') {
+        add(pile, heldCard(data.player_id || playerContext.playerId), 'Draw');
+    } else if (type === 'draw_discarded') {
+        add(heldCard(data.player_id), discard, 'Discard', data.card);
+    } else if (type === 'cards_swapped' || type === 'replacement_given') {
+        if (data.player1_id == null || data.card1_index == null) return moves;
+        const first = handSlot(data.player1_id, data.card1_index);
+        if (data.player2_id != null && data.card2_index != null) {
+            const second = handSlot(data.player2_id, data.card2_index);
+            add(first, second, type === 'replacement_given' ? 'Give' : 'Swap');
+            if (type === 'cards_swapped') add(second, first, 'Swap');
+        } else if (data.draw_source) {
+            const held = heldCard(data.player1_id);
+            add(document.querySelector(held)?.getBoundingClientRect().width ? held : pile, first, 'Into hand');
+            add(first, discard, 'To discard', data.room.game_state.discard_pile.at(-1));
         }
+    } else if (type === 'card_eliminated' || type === 'card_played') {
+        const playerId = data.target_player_id || data.player_id;
+        if (playerId && data.card_index != null) add(handSlot(playerId, data.card_index), discard, 'Match', data.removed_card || data.card);
     }
+    return moves;
+}
 
-    if (container) {
-        // Select button with matching data-index
-        // Using attribute selector is safer than assuming child index
-        const btn = container.querySelector(`button[data-index='${idx}']`);
-        if (!btn) console.warn('findCardElement: Button with data-index', idx, 'not found in container');
-        return btn;
+let motionFrame = 0;
+function clearTableMotion() {
+    cancelAnimationFrame(motionFrame);
+    document.getElementById('table-motion').replaceChildren();
+}
+
+// Flights are decorative. The live board accepts the next event immediately.
+// Resolve destinations each frame because turn changes rebuild the seats.
+function playTableMoves(moves) {
+    if (!moves.length || document.hidden) return;
+    clearTableMotion();
+    const layer = document.getElementById('table-motion');
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const flights = moves.map(move => {
+        const card = document.createElement('div');
+        card.className = 'flight-card';
+        if (move.face) {
+            card.classList.add('public-card');
+            card.textContent = getShareCardRank(move.face) + getSuitSymbol(move.face.suit);
+            card.classList.add(getCardColor(move.face) === 'red' ? 'card-red' : 'card-black');
+        } else {
+            card.classList.add('card-back');
+        }
+        const label = document.createElement('span');
+        label.className = 'flight-label';
+        label.textContent = move.label;
+        card.appendChild(label);
+        layer.appendChild(card);
+        return { ...move, card };
+    });
+    const start = performance.now();
+    function frame(now) {
+        const progress = Math.min(1, Math.max(0, (now - start - 130) / 650));
+        const t = reduced ? 1 : progress * progress * (3 - 2 * progress);
+        for (const { rect, to, card } of flights) {
+            const end = document.querySelector(to)?.getBoundingClientRect();
+            if (!end?.width || !end.height) { card.hidden = true; continue; }
+            card.hidden = false;
+            const x = rect.left + (end.left - rect.left) * t;
+            const y = rect.top + (end.top - rect.top) * t;
+            card.style.transform = `translate(${x}px, ${y}px)`;
+            card.style.width = `${rect.width + (end.width - rect.width) * t}px`;
+            card.style.height = `${rect.height + (end.height - rect.height) * t}px`;
+            card.classList.toggle('landed', t === 1);
+        }
+        if (now - start < (reduced ? 650 : 1150)) motionFrame = requestAnimationFrame(frame);
+        else layer.replaceChildren();
     }
-
-    console.warn('findCardElement: Container not found for', pid);
-    return null;
+    frame(start);
 }
 
-/**
- * Animate two rendered cards (typically from two different hands, via a
- * blind-swap/look-and-swap ability) trading places.
- *
- * Both origin slots stay visible and glow with the same "REPLACING" marker
- * used for pile draws, so the exchange reads clearly even to players who
- * aren't holding either card. The clones' travel time must match the
- * `.swapping-clone` CSS transition (DRAW_SWAP_TRAVEL_MS) - cutting the
- * timeout shorter than the transition makes the cards visibly teleport
- * instead of sliding, which is what made this animation feel broken.
- */
-function animateSwap(player1_id, card1_index, player2_id, card2_index, callback) {
-    console.log('animateSwap called:', player1_id, card1_index, player2_id, card2_index);
-    isAnimating = true;
-
-    // Use global latestRoomState for current DOM positions
-    const el1 = findCardElement(player1_id, card1_index, latestRoomState, playerContext.playerId);
-    const el2 = findCardElement(player2_id, card2_index, latestRoomState, playerContext.playerId);
-
-    if (!el1 || !el2) {
-        console.warn('animateSwap: Elements not found. el1:', !!el1, 'el2:', !!el2);
-        isAnimating = false;
-        if (callback) callback();
-        return;
-    }
-
-    const rect1 = el1.getBoundingClientRect();
-    const rect2 = el2.getBoundingClientRect();
-
-    const clone1 = el1.cloneNode(true);
-    const clone2 = el2.cloneNode(true);
-
-    clone1.classList.add('swapping-clone', 'swap-incoming');
-    clone2.classList.add('swapping-clone', 'swap-incoming');
-    addSwapMotionLabel(clone1, 'Swapping');
-    addSwapMotionLabel(clone2, 'Swapping');
-
-    styleFixedClone(clone1, rect1);
-    styleFixedClone(clone2, rect2);
-    document.body.appendChild(clone1);
-    document.body.appendChild(clone2);
-
-    // Leave both origin slots visible (not hidden) so their pulsing
-    // "REPLACING" marker stays on screen for the whole exchange - it's what
-    // makes the swap obvious before the clones finish crossing.
-    el1.classList.add('swap-target-slot');
-    el2.classList.add('swap-target-slot');
-
-    // Force layout
-    void clone1.offsetHeight;
-
-    setTimeout(() => {
-        requestAnimationFrame(() => {
-            clone1.style.top = rect2.top + 'px';
-            clone1.style.left = rect2.left + 'px';
-
-            clone2.style.top = rect1.top + 'px';
-            clone2.style.left = rect1.left + 'px';
-        });
-
-        setTimeout(() => {
-            if (clone1.parentNode) document.body.removeChild(clone1);
-            if (clone2.parentNode) document.body.removeChild(clone2);
-
-            el1.classList.remove('swap-target-slot');
-            el2.classList.remove('swap-target-slot');
-
-            isAnimating = false;
-            console.log('Animation finished, calling callback');
-            if (callback) callback();
-        }, DRAW_SWAP_TRAVEL_MS);
-    }, DRAW_SWAP_STAGE_MS);
-}
-
-/**
- * Animate a single card moving from one player's hand directly into another
- * player's (now-empty) hand slot - the elimination "give a replacement"
- * flow. Mirrors animateDrawSwap's staged pulse-then-travel timing so all the
- * swap animations feel consistent.
- */
-function animateHandTransfer(fromPlayerId, fromIndex, toPlayerId, toIndex, callback) {
-    console.log('animateHandTransfer called:', fromPlayerId, fromIndex, toPlayerId, toIndex);
-    isAnimating = true;
-
-    const source = findCardElement(fromPlayerId, fromIndex, latestRoomState, playerContext.playerId);
-    const target = findCardElement(toPlayerId, toIndex, latestRoomState, playerContext.playerId);
-
-    if (!source || !target) {
-        console.warn('animateHandTransfer: Elements not found. source:', !!source, 'target:', !!target);
-        isAnimating = false;
-        if (callback) callback();
-        return;
-    }
-
-    const sourceRect = source.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-
-    const incoming = source.cloneNode(true);
-    incoming.classList.add('swapping-clone', 'swap-incoming');
-    addSwapMotionLabel(incoming, 'Replacement');
-    styleFixedClone(incoming, sourceRect);
-    document.body.appendChild(incoming);
-
-    target.classList.add('swap-target-slot');
-    source.classList.add('swap-source-pulse');
-
-    void incoming.offsetHeight;
-
-    setTimeout(() => {
-        requestAnimationFrame(() => {
-            incoming.style.top = targetRect.top + 'px';
-            incoming.style.left = targetRect.left + 'px';
-            incoming.style.width = targetRect.width + 'px';
-            incoming.style.height = targetRect.height + 'px';
-        });
-
-        setTimeout(() => {
-            if (incoming.parentNode) document.body.removeChild(incoming);
-            target.classList.remove('swap-target-slot');
-            source.classList.remove('swap-source-pulse');
-            isAnimating = false;
-            if (callback) callback();
-        }, DRAW_SWAP_TRAVEL_MS);
-    }, DRAW_SWAP_STAGE_MS);
-}
-
-/**
- * Animate a drawn card moving into a hand slot and the replaced card leaving.
- */
-function animateDrawSwap(playerId, cardIndex, drawSource, callback) {
-    console.log('animateDrawSwap called:', playerId, cardIndex, drawSource);
-    isAnimating = true;
-
-    const target = findCardElement(playerId, cardIndex, latestRoomState, playerContext.playerId);
-    if (!target) {
-        console.warn('animateDrawSwap: Target card not found');
-        isAnimating = false;
-        if (callback) callback();
-        return;
-    }
-
-    const source = findDrawSwapSourceElement(drawSource);
-    const discardDestination = findDrawSwapDiscardDestination();
-    const targetRect = target.getBoundingClientRect();
-    const sourceRect = source
-        ? source.getBoundingClientRect()
-        : {
-            top: targetRect.top - 80,
-            left: targetRect.left,
-            width: targetRect.width,
-            height: targetRect.height
-        };
-    const discardRect = discardDestination
-        ? discardDestination.getBoundingClientRect()
-        : {
-            top: targetRect.top + targetRect.height + 56,
-            left: targetRect.left,
-            width: targetRect.width,
-            height: targetRect.height
-        };
-
-    const incoming = createHiddenCardClone(source, sourceRect, targetRect);
-    const outgoing = target.cloneNode(true);
-    outgoing.classList.add('swapping-clone');
-
-    incoming.classList.add('swap-incoming');
-    outgoing.classList.add('swap-outgoing');
-    addSwapMotionLabel(incoming, 'Into hand');
-    addSwapMotionLabel(outgoing, 'To discard');
-
-    styleFixedClone(outgoing, targetRect);
-    document.body.appendChild(outgoing);
-    incoming.style.opacity = '0';
-    outgoing.style.opacity = '0';
-
-    // Leave a highly visible docking marker in the exact hand slot that will
-    // change. This makes the replacement clear even when the piles sit to one
-    // side of the table on a smaller screen.
-    target.classList.add('swap-target-slot');
-    if (source) source.classList.add('swap-source-pulse');
-
-    void incoming.offsetHeight;
-
-    setTimeout(() => {
-        // The real pile card is replaced by the moving clone, avoiding a
-        // distracting duplicate at the departure point.
-        const originalSourceVisibility = source?.style.visibility;
-        if (source) source.style.visibility = 'hidden';
-
-        incoming.style.opacity = '1';
-        outgoing.style.opacity = '1';
-
-        requestAnimationFrame(() => {
-            incoming.style.top = targetRect.top + 'px';
-            incoming.style.left = targetRect.left + 'px';
-            incoming.style.width = targetRect.width + 'px';
-            incoming.style.height = targetRect.height + 'px';
-
-            // A card drawn from the deck is always discarded to the discard
-            // pile, not back to the deck. Discard draws naturally travel back
-            // to that same pile after being exchanged.
-            outgoing.style.top = discardRect.top + 'px';
-            outgoing.style.left = discardRect.left + 'px';
-            outgoing.style.width = discardRect.width + 'px';
-            outgoing.style.height = discardRect.height + 'px';
-        });
-
-        setTimeout(() => {
-            if (incoming.parentNode) document.body.removeChild(incoming);
-            if (outgoing.parentNode) document.body.removeChild(outgoing);
-            target.classList.remove('swap-target-slot');
-            if (source) {
-                source.classList.remove('swap-source-pulse');
-                source.style.visibility = originalSourceVisibility || '';
-            }
-            isAnimating = false;
-            if (callback) callback();
-        }, DRAW_SWAP_TRAVEL_MS);
-    }, DRAW_SWAP_STAGE_MS);
-}
-
-function findDrawSwapSourceElement(drawSource) {
-    const ownDrawnCard = document.querySelector('#drawn-card-display .game-card');
-    if (ownDrawnCard) return ownDrawnCard;
-
-    if (drawSource === 'discard') {
-        return document.querySelector('#top-card .game-card') || document.getElementById('discard-pile');
-    }
-
-    return document.getElementById('deck-card') || document.getElementById('deck-pile');
-}
-
-/**
- * The displaced hand card always joins the discard pile after a draw swap.
- */
-function findDrawSwapDiscardDestination() {
-    return document.querySelector('#top-card .game-card') || document.getElementById('discard-pile');
-}
-
-function createHiddenCardClone(source, sourceRect, targetRect) {
-    const clone = source ? source.cloneNode(true) : document.createElement('div');
-    clone.classList.add('swapping-clone');
-
-    // Keep draw-swap animations private: a face-down card moves into the hand.
-    clone.innerHTML = '';
-    clone.classList.remove('card-red', 'card-black', 'card-special-king');
-    clone.classList.add('card-back', 'game-card');
-
-    styleFixedClone(clone, sourceRect);
-    clone.style.width = (sourceRect.width || targetRect.width) + 'px';
-    clone.style.height = (sourceRect.height || targetRect.height) + 'px';
-    document.body.appendChild(clone);
-    return clone;
-}
-
-function addSwapMotionLabel(clone, text) {
-    const label = document.createElement('span');
-    label.className = 'swap-motion-label';
-    label.textContent = text;
-    clone.appendChild(label);
-}
-
-function styleFixedClone(clone, rect) {
-    clone.style.position = 'fixed';
-    clone.style.top = rect.top + 'px';
-    clone.style.left = rect.left + 'px';
-    clone.style.width = rect.width + 'px';
-    clone.style.height = rect.height + 'px';
-    clone.style.margin = '0';
-    clone.style.transform = 'none';
-    clone.style.zIndex = '9999';
-    clone.style.pointerEvents = 'none';
-}
+window.addEventListener('resize', clearTableMotion);
+window.addEventListener('scroll', clearTableMotion, { capture: true, passive: true });
 
 /**
  * Re-apply persistent look/peek indicators after a board re-render.
@@ -2883,7 +2623,7 @@ function styleFixedClone(clone, rect) {
 function applyIndicators() {
     for (const [pid, indices] of Object.entries(activeLookIndicators)) {
         for (const idx of Object.keys(indices)) {
-            const btn = findCardElement(pid, parseInt(idx), latestRoomState, playerContext.playerId);
+            const btn = findCardElement(pid, parseInt(idx));
             if (btn) btn.classList.add('being-looked-at');
         }
     }
